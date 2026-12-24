@@ -6,10 +6,13 @@ from warnings import warn
 import numpy as np
 from scipy.stats import linregress
 from scipy.signal import convolve
-from samos.trajectory import check_trajectory_compatibility, Trajectory
+from samos.trajectory import (check_trajectory_compatibility,
+                             IncompatibleTrajectoriesException,
+                             Trajectory)
 from samos.utils.attributed_array import AttributedArray
 from samos.utils.constants import ANG2_FS_TO_CM2_S
 from samos.utils.exceptions import InputError
+from samos.utils.precision import parse_precision, resolve_dtype
 from samos.utils.time_units import parse_time
 
 
@@ -31,6 +34,7 @@ RunningParams = namedtuple('RunningParams', [
     'do_long',
     't_long_end_dt',
     't_long_factor',
+    'dtype',
 ])
 
 
@@ -193,6 +197,39 @@ def _com_array(trajectory, atomic_species, array, kernel):
     masses = _get_masses(trajectory)
     factors, prefactor = _species_factors(trajectory, atomic_species)
     return kernel(array, masses, factors), [1], prefactor
+
+
+def _resolve_precision(trajectories, kernel, precision):
+    """
+    The dtype one analysis runs at, from what was asked for and what
+    the trajectories hold.
+
+    :param trajectories: The trajectories to be analysed.
+    :param kernel: Key into ``samos.utils.precision._MIN_DTYPE``
+        naming the analysis, or None to apply no floor.
+    :param precision: ``'auto'``, ``'fp32'`` or ``'fp64'``.
+    :returns: A numpy dtype.
+    :raises IncompatibleTrajectoriesException: If the trajectories are
+        stored at different precisions and none was asked for.
+    """
+    requested = parse_precision(precision)
+    stored = {t.float_dtype for t in trajectories} or {np.dtype(np.float64)}
+    if len(stored) > 1:
+        if requested is None:
+            raise IncompatibleTrajectoriesException(
+                'Trajectories are stored at different precisions ({}). '
+                'Pass precision=... to say which one to analyse them '
+                'at.'.format(', '.join(sorted(str(d) for d in stored))))
+        stored = {max(stored, key=lambda d: d.itemsize)}
+    stored = stored.pop()
+    if kernel is None:
+        return requested or stored
+    dtype, reason = resolve_dtype(kernel, requested, stored)
+    if reason is not None:
+        # stacklevel 4: _resolve_precision <- _get_running_params <-
+        # the get_* method <- the caller, who is the one to tell.
+        warn(reason, stacklevel=4)
+    return dtype
 
 
 def _fit_block(block, fit, t_list_fit_fs, decomposed):
@@ -392,7 +429,8 @@ class DynamicsAnalyzer:
                             block_length=None, nr_of_blocks=None,
                             do_com=False, do_long=False,
                             t_long_end=None, t_long_factor=None,
-                            require_fitting=True):
+                            require_fitting=True,
+                            kernel=None, precision='auto'):
         """
         Parse and validate analysis parameters, converting all time
         values to integer timesteps.
@@ -440,6 +478,13 @@ class DynamicsAnalyzer:
         :param float t_long_factor:
             Fraction of the trajectory length to use as the long-time
             window (dimensionless).  Mutually exclusive with *t_long_end*.
+        :param str kernel:
+            The analysis being run, naming its entry in
+            ``samos.utils.precision._MIN_DTYPE``.  None applies no
+            precision floor.
+        :param str precision:
+            Working precision: 'fp32', 'fp64', or 'auto' (default),
+            which follows the dtype the trajectories are stored at.
         :param bool require_fitting:
             Whether this analysis fits a time series (default True).
             :meth:`get_msd` and :meth:`get_vaf` pass True and therefore
@@ -569,6 +614,8 @@ class DynamicsAnalyzer:
             do_long=do_long,
             t_long_end_dt=t_long_end_dt,
             t_long_factor=t_long_factor,
+            dtype=_resolve_precision(
+                getattr(self, '_trajectories', ()), kernel, precision),
         )
 
     def get_msd(self, decomposed=False, atom_indices=None,
@@ -580,6 +627,7 @@ class DynamicsAnalyzer:
                 block_length=None, nr_of_blocks=None,
                 do_com=False, do_long=False,
                 t_long_end=None, t_long_factor=None,
+                precision='auto',
                 **kwargs):
         """
         Calculate the mean-square displacement (MSD).
@@ -634,6 +682,12 @@ class DynamicsAnalyzer:
         :param float t_long_factor:
             Fraction of the trajectory length to use as the long-time
             window (dimensionless). Mutually exclusive with *t_long_end*.
+        :param str precision:
+            Working precision: ``'fp32'``, ``'fp64'``, or
+            ``'auto'`` (the default), which follows the dtype
+            the trajectories are stored at.  ``'fp32'`` is
+            refused here and warned about: the MSD identity
+            cancels two large terms and needs fp64.
         :raises InputError:
             If old-style unit-suffix kwargs are passed (e.g.
             ``t_end_fit_ps``). These were removed in the API redesign;
@@ -658,6 +712,7 @@ class DynamicsAnalyzer:
             do_com=do_com, do_long=do_long,
             t_long_end=t_long_end, t_long_factor=t_long_factor,
             require_fitting=True,
+            kernel='msd', precision=precision,
         )
         # A scalar fit window is a list of one window from here on, so
         # that the fitting below has a single code path.  The extra
@@ -706,6 +761,9 @@ class DynamicsAnalyzer:
                         indices_of_interest = [
                             i for i in indices_of_interest
                             if i in atom_indices]
+                # Cast here rather than on the stored array: the
+                # trajectory keeps the precision it was read at.
+                positions = np.asarray(positions, dtype=p.dtype)
 
                 # make blocks
                 nstep, nat, _ = positions.shape
@@ -944,7 +1002,7 @@ class DynamicsAnalyzer:
                 t_start=0, t_end=None,
                 t_start_fit=0, t_end_fit=None,
                 block_length=None, nr_of_blocks=None,
-                do_com=False, **kwargs):
+                do_com=False, precision='auto', **kwargs):
 
         _check_deprecated_time_kwargs(kwargs)
 
@@ -962,6 +1020,7 @@ class DynamicsAnalyzer:
             block_length=block_length, nr_of_blocks=nr_of_blocks,
             do_com=do_com,
             require_fitting=True,
+            kernel='vaf', precision=precision,
         )
         if p.do_long:
             raise NotImplementedError('Do_long is not implemented for VAF')
@@ -990,6 +1049,7 @@ class DynamicsAnalyzer:
                     indices_of_interest = trajectory.get_indices_of_species(
                         atomic_species, start=1)
                     prefactor = 1
+                velocities = np.asarray(velocities, dtype=p.dtype)
 
                 nstep, nat, _ = velocities.shape
                 block_length_dt_this_traj, nr_of_blocks_this_traj = (
@@ -1187,6 +1247,7 @@ class DynamicsAnalyzer:
                            smoothing=1,
                            block_length=None,
                            nr_of_blocks=None,
+                           precision='auto',
                            **kwargs):
         """
         Calculate the power spectrum.
@@ -1214,6 +1275,10 @@ class DynamicsAnalyzer:
         :param int nr_of_blocks:
             Number of trajectory blocks (default 1).
             Mutually exclusive with *block_length*.
+        :param str precision:
+            Working precision: ``'fp32'``, ``'fp64'``, or ``'auto'``
+            (the default), which follows the dtype the trajectories
+            are stored at.  ``'fp32'`` is honoured here.
         """
 
         from scipy import signal
@@ -1236,6 +1301,7 @@ class DynamicsAnalyzer:
             species_of_interest=species_of_interest,
             block_length=block_length, nr_of_blocks=nr_of_blocks,
             require_fitting=False,
+            kernel='vdos', precision=precision,
         )
         species_of_interest = p.species_of_interest
         smoothing = int(smoothing)
@@ -1255,6 +1321,7 @@ class DynamicsAnalyzer:
                         remove_angular_momentum=remove_angular_momentum)[
                         :, trajectory.get_indices_of_species(atomic_species,
                                                              start=0), :]
+                vel_array = np.asarray(vel_array, dtype=p.dtype)
                 nstep, _, _ = vel_array.shape
                 block_length_dt_this_traj, nr_of_blocks_this_traj = (
                     _resolve_blocks(nstep, p))
@@ -1279,7 +1346,12 @@ class DynamicsAnalyzer:
                 # I mean over all atoms of this species and directions
                 # In the future, maybe consider having a
                 # direction resolved periodogram?
-                pd_this_species_this_traj = pd.mean(axis=(2, 3))
+                # The mean over atoms and directions is the last
+                # fp32 step: what gets stored is fp64 whatever
+                # the periodogram ran at, so no output array's
+                # dtype depends on the precision asked for.
+                pd_this_species_this_traj = pd.mean(
+                    axis=(2, 3), dtype=np.float64)
                 # Smothening the array:
                 if smoothing > 1:
                     # Running mean over frequency bins.  The kernel must

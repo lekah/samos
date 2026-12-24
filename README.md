@@ -99,7 +99,7 @@ Time values are plain floats; the unit is set with `--t-unit`
 
 ### Options that need a real trajectory
 
-These three are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`,
+These four are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`,
 but **not** by `samos-rdf` or `samos-adf`.  A timestep presumes the
 frames are a time series, and recentering and deriving velocities both
 presume that atom *i* is the same atom in every frame.  The RDF and the
@@ -111,6 +111,7 @@ offer them.
 | `--timestep FS` | Override the trajectory timestep (fs) |
 | `--recenter` | Subtract centre-of-mass motion before analysis |
 | `--compute-velocities` | Derive velocities from positions (Verlet formula) |
+| `--precision {auto,fp32,fp64}` | Precision to read and compute at (default `auto`) |
 
 `-n/--nblocks N` splits the trajectory into N blocks and is accepted by
 `samos-msd`, `samos-vaf` and `samos-vdos`.  It is not accepted by
@@ -176,6 +177,42 @@ samos-msd traj.extxyz --recenter
 # trajectory does not store them)
 samos-vaf traj.extxyz --compute-velocities
 ```
+
+### Working precision
+
+`--precision fp32` halves what a trajectory costs on disk and in memory, and runs the correlations through single-precision FFTs.
+`fp64` forces double precision.
+`auto`, the default, makes no decision of its own: it keeps whatever the file already holds, and stores fp64 when reading a LAMMPS dump, so nothing on disk is ever narrowed unasked.
+
+```bash
+# Store and analyse a 2501-frame dump in single precision
+samos-vdos traj.lammpstrj --lammps --timestep 10 --precision fp32
+
+# Write a single-precision trajectory out once, analyse it many times
+python -m samos.io.lammps traj.lammpstrj --types Li Ge P S \
+    --precision fp32 -o traj.tar.gz
+```
+
+The conversion factors are applied in double precision and the result rounded once, whichever precision is asked for.
+Which analyses honour `fp32` is a property of their algorithm, and is registered in `_MIN_DTYPE` in `samos/utils/precision.py`:
+
+| Analysis | Narrowest it runs at | Why |
+|----------|---------------------|-----|
+| VAF, VDOS | fp32 | Velocities are zero-mean and bounded, and the correlation is read straight off the FFT |
+| MSD | fp64 | The identity subtracts two quantities of size `nstep * \|r\|^2` whose difference at short lag is smaller than the error an fp32 FFT leaves in either one |
+
+So `samos-msd --precision fp32` computes at fp64 and says so once:
+
+```
+--precision fp32 was requested, but the MSD kernel needs to run at
+fp64; computing at fp64.
+```
+
+A requested narrowing that the analysis can take is silent -- it is what was asked for.
+Only the floor overriding a request is worth a line, and reading an fp32 trajectory with no `--precision` at all never warns.
+
+No result array's dtype depends on the flag.
+The per-atom correlations run at the precision asked for, but every accumulator they are summed into is fp64 and is stored as such, so a CSV or a saved `TimeSeries` reads the same either way.
 
 ### Selecting frames
 
@@ -357,6 +394,10 @@ Time parameters (`t_start`, `t_end`, `t_start_fit`, `t_end_fit`,
 `block_length`, `t_long_end`) all accept a plain numeric value; the
 unit is set once per call via `t_unit` (`'fs'`, `'ps'`, or `'dt'`).
 `stepsize_t` and `stepsize_tau` are always plain integer timestep counts.
+
+`get_msd`, `get_vaf` and `get_power_spectrum` each take `precision=`, with the same three values and the same floor as the flag.
+`read_lammps_dump` and `cli.load_trajectory` take it too, where it decides only what gets stored.
+`AttributedArray.cast_float_arrays(dtype)` narrows or widens an existing trajectory in place, and `float_dtype` reports what one holds.
 
 ### Frames that do not share their atoms
 

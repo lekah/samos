@@ -8,6 +8,7 @@ from ase.data import atomic_masses, chemical_symbols
 from samos.structurelist import StructureList
 from samos.trajectory import Trajectory
 from samos.utils.units import UNIT_SYSTEMS as _LAMMPS_UNITS
+from samos.utils.precision import PRECISIONS, parse_precision
 
 #  only matches positive integers
 integer_regex = re.compile(r'(?P<int>\d+)')  # noqa: W605
@@ -475,6 +476,7 @@ def _thermo_arrays(thermo_file, timesteps, thermo_pe=None,
 
 def _build_structure_list(filename, positions, types, cells,
                           per_atom=None, per_frame=None, conversions=None,
+                          dtype=np.float64,
                           outfile=None, save_extxyz=False, quiet=False):
     """
     Assemble the frames of a dump that is not a trajectory.
@@ -488,6 +490,7 @@ def _build_structure_list(filename, positions, types, cells,
         thermo file.
     :param dict conversions: Unit factors for
         :meth:`~samos.structurelist.StructureList.apply_unit_conversion`.
+    :param dtype: The precision to store the float arrays at.
     :returns: A :class:`~samos.structurelist.StructureList`.
     """
     structures = StructureList.from_frames(positions, types, cells,
@@ -497,6 +500,7 @@ def _build_structure_list(filename, positions, types, cells,
     for name, values in (per_frame or {}).items():
         structures.set_per_frame_array(name, values)
     structures.apply_unit_conversion(**(conversions or {}))
+    structures.cast_float_arrays(dtype)
     if not quiet:
         print('Creating StructureList of length {}'.format(
             structures.nstep))
@@ -525,7 +529,7 @@ def read_lammps_dump(filename, elements=None,
                      s_conv=1.0, v_conv=1.0,
                      additional_keywords_dump=[], quiet=False,
                      istep=1, nsteps=None, units=None,
-                     on_changing_atoms='error'):
+                     on_changing_atoms='error', precision='auto'):
     """
     Read a filedump from lammps.
     It expects atomid to be printed, and positions
@@ -590,6 +594,12 @@ def read_lammps_dump(filename, elements=None,
 
         A dump whose frames do all hold the same atoms is read as a
         trajectory whichever of the three is given.
+    :param precision:
+        The precision to store the float arrays at: ``'fp32'``,
+        ``'fp64'``, or ``'auto'`` (the default), which stores fp64.
+        Applied once the conversion factors have been applied, so
+        they are always applied in double and the result is rounded
+        once.  Halves what a trajectory costs on disk and in memory.
     :raises ChangingAtomsInDump:
         If the frames differ and *on_changing_atoms* is ``'error'``.
     """
@@ -598,6 +608,10 @@ def read_lammps_dump(filename, elements=None,
             "Unknown policy '{}' for on_changing_atoms. Supported: "
             '{}.'.format(on_changing_atoms,
                          ', '.join(CHANGING_ATOMS_POLICIES)))
+    # Resolved before the file is opened, so a misspelt precision
+    # does not cost a read of the whole dump.  'auto' means fp64
+    # here: what goes to disk is never narrowed unasked.
+    dtype = parse_precision(precision) or np.float64
     if units is not None:
         if units not in _LAMMPS_UNITS:
             raise ValueError(
@@ -758,6 +772,7 @@ def read_lammps_dump(filename, elements=None,
                        if thermo_file else None),
             conversions=dict(l_conv=l_conv, v_conv=v_conv, f_conv=f_conv,
                              e_conv=e_conv, s_conv=s_conv),
+            dtype=dtype,
             outfile=outfile, save_extxyz=save_extxyz, quiet=quiet)
     if not quiet:
         print(f'Creating Trajectory of length {len(timesteps)}')
@@ -790,6 +805,7 @@ def read_lammps_dump(filename, elements=None,
     traj.apply_unit_conversion(
         l_conv=l_conv, v_conv=v_conv, f_conv=f_conv,
         e_conv=e_conv, s_conv=s_conv)
+    traj.cast_float_arrays(dtype)
     if save_extxyz or (outfile is not None and outfile.endswith('extxyz')):
         from ase.io import write
         path_to_save = outfile or filename + '.extxyz'
@@ -879,6 +895,12 @@ def _build_parser():
                         default=[])
     parser.add_argument('-q', '--quiet', action='store_true',
                         help='Do not print anything')
+    parser.add_argument(
+        '--precision', default='auto', choices=PRECISIONS,
+        help='Precision to store the float arrays at. fp32 halves '
+             'the size of the trajectory on disk and in memory; the '
+             'conversion factors are applied in fp64 either way. '
+             'auto stores fp64.')
     parser.add_argument(
         '--changing-atoms', dest='on_changing_atoms', default='error',
         choices=CHANGING_ATOMS_POLICIES,

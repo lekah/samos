@@ -19,6 +19,15 @@ one slot from what t_list_fs claims), a pre-existing bug independent
 of this rewrite -- fixed here rather than reproduced. VAF's Fortran
 loop already started at t=0, so its behaviour is unchanged.
 
+Precision: the per-atom work arrays follow the dtype of the
+positions or velocities handed in, so an fp32 trajectory is correlated
+by an fp32 FFT, while the accumulators the result is summed into stay
+fp64 and are written as such. The accumulators are a few thousand
+elements against tens of millions in the work arrays, so holding them
+wide costs nothing and keeps VAF's running integral, a serial sum over
+the lags, from drifting. Which analyses may be handed an fp32 array at
+all is decided by samos.utils.precision, not here.
+
 stepsize_tau: accepted for signature compatibility, but every origin
 in a block is now used regardless of its value -- with an O(N log N)
 correlation there is no cost to using all of them, so subsampling
@@ -48,7 +57,7 @@ def _window_sums(x, start, length, max_shift):
     ``sum(x[start+shift : start+length+shift])`` for shift=0..max_shift,
     for a 1-D array *x*, via one prefix sum -- O(1) per shift.
     """
-    prefix = np.concatenate(([0.0], np.cumsum(x)))
+    prefix = np.concatenate((np.zeros(1, dtype=x.dtype), np.cumsum(x)))
     shifts = np.arange(max_shift + 1)
     return prefix[start + length + shifts] - prefix[start + shifts]
 
@@ -88,7 +97,7 @@ def calculate_msd_specific_atoms(positions, indices_of_interest,
     _warn_if_subsampled(stepsize_tau)
     idx0 = np.asarray(indices_of_interest, dtype=int) - 1
     max_shift = stepsize_t * (nr_of_t - 1)
-    msd = np.zeros((nr_of_blocks, nr_of_t))
+    msd = np.zeros((nr_of_blocks, nr_of_t), dtype=np.float64)
 
     for iat in idx0:
         traj = positions[:, iat, :]  # (nstep, 3)
@@ -96,7 +105,7 @@ def calculate_msd_specific_atoms(positions, indices_of_interest,
         for ib in range(nr_of_blocks):
             start = ib * block_length_dt
             sw = _window_sums(s, start, block_length_dt, max_shift)
-            c = np.zeros(max_shift + 1)
+            c = np.zeros(max_shift + 1, dtype=traj.dtype)
             for ipol in range(3):
                 c += _block_correlate(
                     traj[:, ipol], traj[:, ipol], start,
@@ -127,15 +136,16 @@ def calculate_msd_specific_atoms_max_stats(positions, indices_of_interest,
     idx0 = np.asarray(indices_of_interest, dtype=int) - 1
     max_shift = stepsize_t * (nr_of_t - 1)
     shifts = np.arange(0, max_shift + 1, stepsize_t)  # length nr_of_t
-    msd_sum = np.zeros(nr_of_t)
-    count = np.zeros(nr_of_t)
+    msd_sum = np.zeros(nr_of_t, dtype=np.float64)
+    count = np.zeros(nr_of_t, dtype=np.float64)
 
     for iat in idx0:
         traj = positions[:, iat, :]
         n = traj.shape[0]
         s = np.einsum('sc,sc->s', traj, traj)
-        prefix = np.concatenate(([0.0], np.cumsum(s)))
-        c = np.zeros(n)
+        prefix = np.concatenate((np.zeros(1, dtype=s.dtype),
+                                 np.cumsum(s)))
+        c = np.zeros(n, dtype=traj.dtype)
         for ipol in range(3):
             full = correlate(traj[:, ipol], traj[:, ipol],
                              mode='full', method='fft')
@@ -159,7 +169,7 @@ def calculate_msd_specific_atoms_decompose_d(positions, indices_of_interest,
     _warn_if_subsampled(stepsize_tau)
     idx0 = np.asarray(indices_of_interest, dtype=int) - 1
     max_shift = stepsize_t * (nr_of_t - 1)
-    msd = np.zeros((nr_of_blocks, nr_of_t, 3, 3))
+    msd = np.zeros((nr_of_blocks, nr_of_t, 3, 3), dtype=np.float64)
 
     for iat in idx0:
         traj = positions[:, iat, :]  # (nstep, 3)
@@ -196,13 +206,13 @@ def calculate_vaf_specific_atoms(velocities, indices_of_interest,
     _warn_if_subsampled(stepsize_tau)
     idx0 = np.asarray(indices_of_interest, dtype=int) - 1
     max_shift = stepsize_t * (nr_of_t - 1)
-    vaf = np.zeros((nr_of_blocks, nr_of_t))
+    vaf = np.zeros((nr_of_blocks, nr_of_t), dtype=np.float64)
 
     for iat in idx0:
         traj = velocities[:, iat, :]
         for ib in range(nr_of_blocks):
             start = ib * block_length_dt
-            c = np.zeros(max_shift + 1)
+            c = np.zeros(max_shift + 1, dtype=traj.dtype)
             for ipol in range(3):
                 c += _block_correlate(
                     traj[:, ipol], traj[:, ipol], start,

@@ -3,6 +3,7 @@
 import io
 import re
 import unittest
+import warnings
 from contextlib import redirect_stdout
 import numpy as np
 from ase import Atoms
@@ -936,6 +937,112 @@ class TestDiffusionIsPrinted(unittest.TestCase):
     def test_quiet_prints_nothing(self):
         _, text = self._run('get_msd', 0, nr_of_blocks=3)
         self.assertEqual(text, '')
+
+
+class TestPrecision(unittest.TestCase):
+    """The precision keyword through the public analyses: fp32 is
+    honoured where the analysis can take it, refused where it cannot,
+    and never changes the dtype of what comes back."""
+
+    def _trajectory(self, dtype=np.float64, nstep=400, nat=6, seed=11):
+        rng = np.random.default_rng(seed)
+        t = Trajectory(atoms=Atoms('H2O2Li2', cell=np.eye(3) * 10),
+                       timestep=1.)
+        t.set_positions(
+            np.cumsum(rng.normal(0, .1, (nstep, nat, 3)), axis=0))
+        t.calculate_velocities_from_positions()
+        t.cast_float_arrays(dtype)
+        return t
+
+    def _analyzer(self, *trajectories):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        return DynamicsAnalyzer(trajectories=list(trajectories),
+                                verbosity=0)
+
+    def test_the_floor_makes_msd_independent_of_how_it_was_stored(self):
+        """An fp32 trajectory and the same numbers widened back to
+        fp64 must give the same MSD to the bit: the floor casts the
+        fp32 one up before any arithmetic happens."""
+        narrow = self._trajectory(np.float32)
+        widened = self._trajectory(np.float32)
+        widened.cast_float_arrays(np.float64)
+        kwargs = dict(t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            got = self._analyzer(narrow).get_msd(precision='fp32', **kwargs)
+        want = self._analyzer(widened).get_msd(**kwargs)
+        for name in want.get_arraynames():
+            np.testing.assert_array_equal(got.get_array(name),
+                                          want.get_array(name))
+
+    def test_msd_refuses_fp32_and_says_so_once(self):
+        d = self._analyzer(self._trajectory(np.float32))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            d.get_msd(t_end_fit=100, t_unit='dt', nr_of_blocks=2,
+                      precision='fp32')
+        messages = [str(w.message) for w in caught
+                    if 'precision' in str(w.message)]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            messages[0],
+            '--precision fp32 was requested, but the MSD kernel needs '
+            'to run at fp64; computing at fp64.')
+
+    def test_msd_on_fp32_data_is_silent_without_a_request(self):
+        """Widening something nobody asked to narrow is not news."""
+        d = self._analyzer(self._trajectory(np.float32))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            d.get_msd(t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        self.assertEqual([str(w.message) for w in caught
+                          if 'precision' in str(w.message)], [])
+
+    def test_vaf_and_vdos_honour_fp32_silently(self):
+        d = self._analyzer(self._trajectory())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            vaf = d.get_vaf(t_end_fit=100, t_unit='dt', nr_of_blocks=2,
+                            precision='fp32')
+            vdos = d.get_power_spectrum(nr_of_blocks=2, precision='fp32')
+        self.assertEqual([str(w.message) for w in caught
+                          if 'precision' in str(w.message)], [])
+        for series in (vaf, vdos):
+            for name in series.get_arraynames():
+                self.assertEqual(series.get_array(name).dtype,
+                                 np.float64,
+                                 '{} came back narrow'.format(name))
+
+    def test_vaf_in_fp32_tracks_the_fp64_result(self):
+        d = self._analyzer(self._trajectory())
+        kwargs = dict(t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        wide = d.get_vaf(**kwargs)
+        narrow = d.get_vaf(precision='fp32', **kwargs)
+        name = [n for n in wide.get_arraynames()
+                if n.startswith('vaf_isotropic')][0]
+        np.testing.assert_allclose(narrow.get_array(name),
+                                   wide.get_array(name),
+                                   rtol=1e-4, atol=1e-8)
+
+    def test_mixed_precisions_need_an_explicit_choice(self):
+        from samos.trajectory import IncompatibleTrajectoriesException
+        d = self._analyzer(self._trajectory(np.float32),
+                           self._trajectory(np.float64))
+        with self.assertRaises(IncompatibleTrajectoriesException) as cm:
+            d.get_vaf(t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        self.assertIn('precision', str(cm.exception))
+
+    def test_mixed_precisions_are_fine_once_one_is_named(self):
+        d = self._analyzer(self._trajectory(np.float32),
+                           self._trajectory(np.float64))
+        d.get_vaf(t_end_fit=100, t_unit='dt', nr_of_blocks=2,
+                  precision='fp32')
+
+    def test_an_unknown_precision_is_refused(self):
+        d = self._analyzer(self._trajectory())
+        with self.assertRaises(ValueError):
+            d.get_vaf(t_end_fit=100, t_unit='dt', nr_of_blocks=2,
+                      precision='single')
 
 
 if __name__ == '__main__':

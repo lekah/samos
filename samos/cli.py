@@ -33,6 +33,7 @@ from samos.io.lammps import (
     read_lammps_dump,
 )
 from samos.analysis.dynamics import DynamicsAnalyzer
+from samos.utils.precision import PRECISIONS, parse_precision
 from samos.analysis.rdf import RDF, ADF, pairs_with_other_species
 from samos.utils.units import UNIT_SYSTEMS
 from samos.plotting.plot_dynamics import (
@@ -194,7 +195,8 @@ def _changing_atoms_policy(changing_atoms, allow_structures):
 
 def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                     lammps_elements=None, lammps=False, units=None,
-                    allow_structures=False, changing_atoms=None):
+                    allow_structures=False, changing_atoms=None,
+                    precision='auto', quiet=False):
     """
     Load a trajectory from *trajectory_path* and return a
     :class:`~samos.trajectory.Trajectory` instance.
@@ -238,6 +240,13 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         a :class:`~samos.structurelist.StructureList`.  None, the
         default, means ``'structures'`` where *allow_structures* and
         ``'error'`` otherwise.
+    :param str precision:
+        Precision to store the float arrays at: ``'fp32'``,
+        ``'fp64'``, or ``'auto'`` (the default), which keeps whatever
+        the file holds and stores fp64 for a LAMMPS dump.
+    :param bool quiet:
+        Whether to silence what the LAMMPS reader prints about the
+        columns and the cell it found.
     :returns:
         :class:`~samos.trajectory.Trajectory`, or a
         :class:`~samos.structurelist.StructureList` when the frames
@@ -253,7 +262,9 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                                     elements=lammps_elements,
                                     timestep=timestep,
                                     units=units,
-                                    on_changing_atoms=policy)
+                                    on_changing_atoms=policy,
+                                    precision=precision,
+                                    quiet=quiet)
         except ChangingAtomsInDump as exc:
             if policy != 'error':
                 # The frames differ and the analysis was willing to
@@ -289,6 +300,9 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                 aselist = aselist[:differs[0]]
             else:
                 structures = StructureList.from_atoms(aselist)
+                dtype = parse_precision(precision)
+                if dtype is not None:
+                    structures.cast_float_arrays(dtype)
                 if units is not None:
                     # Only the length factor: a structure list stores no
                     # velocities, forces, energies or stress for the rest
@@ -301,12 +315,15 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         traj.set_timestep(timestep)
     if units is not None:
         traj.apply_unit_conversion(**UNIT_SYSTEMS[units])
+    dtype = parse_precision(precision)
+    if dtype is not None:
+        traj.cast_float_arrays(dtype)
     return traj
 
 
 def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
             t_start_fit=5., t_end_fit=10., t_unit='ps', nblocks=1,
-            write=None, verbosity=1):
+            write=None, verbosity=1, precision='auto'):
     """
     Compute the MSD for *traj* and optionally display or save a plot.
 
@@ -334,6 +351,10 @@ def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
         If given, write the mean MSD for each species to this CSV file.
         Columns: ``t_fs``, then ``msd_{species}_A2`` per species.
     :param int verbosity: 0 silences the analyzer's progress printing.
+    :param str precision:
+        Working precision: ``'fp32'``, ``'fp64'``, or ``'auto'``
+        (the default), which follows the dtype the trajectory is
+        stored at.
     """
     if species is None:
         species = sorted(set(traj.atoms.get_chemical_symbols()))
@@ -346,6 +367,7 @@ def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
         t_end_fit=t_end_fit,
         t_unit=t_unit,
         nr_of_blocks=nblocks,
+        precision=precision,
     )
 
     if write:
@@ -373,7 +395,8 @@ def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
 def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
             t_start_fit=5., t_end_fit=10., t_end=None, t_unit='ps',
             nblocks=1, integration='trapezoid',
-            remove_angular_momentum=False, write=None, verbosity=1):
+            remove_angular_momentum=False, write=None, verbosity=1,
+            precision='auto'):
     """
     Compute the VAF and its running integral (diffusion coefficient)
     for *traj*, and optionally display or save a plot.
@@ -408,6 +431,10 @@ def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
         If given, write the mean VAF for each species to this CSV file.
         Columns: ``t_fs``, then ``vaf_{species}_A2fs-2`` per species.
     :param int verbosity: 0 silences the analyzer's progress printing.
+    :param str precision:
+        Working precision: ``'fp32'``, ``'fp64'``, or ``'auto'``
+        (the default), which follows the dtype the trajectory is
+        stored at.
     """
     if species is None:
         species = sorted(set(traj.atoms.get_chemical_symbols()))
@@ -423,6 +450,7 @@ def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
         t_end=t_end,
         t_unit=t_unit,
         nr_of_blocks=nblocks,
+        precision=precision,
     )
 
     if write:
@@ -456,7 +484,8 @@ def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
 
 def run_vdos(traj, species=None, plot=False, savefig=None,
              nblocks=1, smoothing=1,
-             remove_angular_momentum=False, write=None, verbosity=1):
+             remove_angular_momentum=False, write=None, verbosity=1,
+             precision='auto'):
     """
     Compute the vibrational density of states (power spectrum via
     Welch periodogram) for *traj*, and optionally display or save a plot.
@@ -480,6 +509,10 @@ def run_vdos(traj, species=None, plot=False, savefig=None,
         CSV file.  Columns: ``frequency_THz``, then one column per
         species named ``vdos_{species}``.
     :param int verbosity: 0 silences the analyzer's progress printing.
+    :param str precision:
+        Working precision: ``'fp32'``, ``'fp64'``, or ``'auto'``
+        (the default), which follows the dtype the trajectory is
+        stored at.
     """
     if species is None:
         species = sorted(set(traj.atoms.get_chemical_symbols()))
@@ -490,6 +523,7 @@ def run_vdos(traj, species=None, plot=False, savefig=None,
         nr_of_blocks=nblocks,
         smoothing=smoothing,
         remove_angular_momentum=remove_angular_momentum,
+        precision=precision,
     )
 
     if write:
@@ -822,7 +856,8 @@ def _frames_parser():
              'stay correct.')
     p.add_argument(
         '-q', '--quiet', action='store_true',
-        help='Silence the analyzer progress output.')
+        help='Silence the progress output of the reader and the '
+             'analyzer.')
 
     plot_group = p.add_mutually_exclusive_group()
     plot_group.add_argument(
@@ -855,6 +890,12 @@ def _traj_parser():
     p.add_argument(
         '--recenter', action='store_true',
         help='Recenter positions and velocities before analysis.')
+    p.add_argument(
+        '--precision', default='auto', choices=PRECISIONS,
+        help='Precision to read and compute at. fp32 halves what the '
+             'trajectory costs in memory and runs the correlations '
+             'through single-precision FFTs; the MSD is computed at '
+             'fp64 regardless and says so. auto follows the file.')
     p.add_argument(
         '--compute-velocities', action='store_true',
         dest='compute_velocities',
@@ -1080,7 +1121,10 @@ def _prepare_frames(args, allow_structures=True):
                              lammps=args.lammps,
                              units=args.units,
                              allow_structures=allow_structures,
-                             changing_atoms=args.changing_atoms)
+                             changing_atoms=args.changing_atoms,
+                             precision=getattr(args, 'precision',
+                                               'auto'),
+                             quiet=args.quiet)
 
     if args.index is not None:
         frames = frames.slice_steps(args.index)
@@ -1132,7 +1176,8 @@ def main_msd(argv=None):
     args = _parser_msd().parse_args(argv)
     run_msd(_prepare(args), stepsize=args.stepsize, nblocks=args.nblocks,
             t_start_fit=args.t_start_fit, t_end_fit=args.t_end_fit,
-            t_unit=args.t_unit, **_output_kwargs(args))
+            t_unit=args.t_unit, precision=args.precision,
+            **_output_kwargs(args))
 
 
 def main_vaf(argv=None):
@@ -1143,7 +1188,7 @@ def main_vaf(argv=None):
             t_end=args.t_end, t_unit=args.t_unit,
             integration=args.integration,
             remove_angular_momentum=args.remove_angular_momentum,
-            **_output_kwargs(args))
+            precision=args.precision, **_output_kwargs(args))
 
 
 def main_vdos(argv=None):
@@ -1151,7 +1196,7 @@ def main_vdos(argv=None):
     args = _parser_vdos().parse_args(argv)
     run_vdos(_prepare(args), nblocks=args.nblocks, smoothing=args.smoothing,
              remove_angular_momentum=args.remove_angular_momentum,
-             **_output_kwargs(args))
+             precision=args.precision, **_output_kwargs(args))
 
 
 def main_rdf(argv=None):

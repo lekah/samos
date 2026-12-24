@@ -269,5 +269,58 @@ class TestStepsizeTauIgnored(unittest.TestCase):
             self.assertEqual(len(caught), 0)
 
 
+class TestSinglePrecision(unittest.TestCase):
+    """The kernels correlate in whatever precision they are handed and
+    accumulate in fp64 regardless, so no result array's dtype depends
+    on how the trajectory was stored."""
+
+    def setUp(self):
+        rng = np.random.default_rng(5)
+        self.nstep, self.nat = 160, 4
+        self.positions = np.cumsum(
+            rng.normal(0, 0.3, (self.nstep, self.nat, 3)), axis=0)
+        self.velocities = rng.normal(0, 1.0, (self.nstep, self.nat, 3))
+        self.idx1 = np.array([1, 3])
+        self.args = (1, 1, 32, 4, 8, self.nstep, self.nat, 2)
+
+    def _vaf(self, velocities):
+        return fd.calculate_vaf_specific_atoms(
+            velocities, self.idx1, 1, 1, 8, 4, 32, 1.0,
+            'trapezoid', self.nstep, self.nat, 2)
+
+    def test_results_are_fp64_whatever_went_in(self):
+        for name, kernel, array in (
+                ('msd', fd.calculate_msd_specific_atoms, self.positions),
+                ('decompose',
+                 fd.calculate_msd_specific_atoms_decompose_d,
+                 self.positions)):
+            with self.subTest(kernel=name):
+                got = kernel(array.astype(np.float32), self.idx1,
+                             *self.args)
+                self.assertEqual(got.dtype, np.float64)
+
+    def test_max_stats_result_is_fp64(self):
+        got = fd.calculate_msd_specific_atoms_max_stats(
+            self.positions.astype(np.float32), self.idx1, 1, 1, 8,
+            self.nstep, self.nat, 2)
+        self.assertEqual(got.dtype, np.float64)
+
+    def test_vaf_result_and_integral_are_fp64(self):
+        vaf, integral = self._vaf(self.velocities.astype(np.float32))
+        self.assertEqual(vaf.dtype, np.float64)
+        self.assertEqual(integral.dtype, np.float64)
+
+    def test_vaf_agrees_across_precisions(self):
+        """Velocities are zero-mean and bounded, so the fp32
+        correlation loses nothing that matters -- which is why fp32 is
+        allowed for VAF and VDOS but not for MSD."""
+        wide, wide_int = self._vaf(self.velocities)
+        narrow, narrow_int = self._vaf(
+            self.velocities.astype(np.float32))
+        np.testing.assert_allclose(narrow, wide, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(narrow_int, wide_int,
+                                   rtol=1e-5, atol=1e-7)
+
+
 if __name__ == '__main__':
     unittest.main()

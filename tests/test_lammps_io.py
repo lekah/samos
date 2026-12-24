@@ -584,5 +584,92 @@ class TestRaggedExport(unittest.TestCase):
         self.assertEqual(args.on_changing_atoms, 'error')
 
 
+@unittest.skipUnless(_have_al31, 'Al31-1200K-1ps.lammpstrj not found')
+class TestPrecision(unittest.TestCase):
+    """--precision decides what the reader stores, and nothing else:
+    the conversion factors are applied in fp64 whatever is asked for,
+    and the integer columns keep their own dtype."""
+
+    def _read(self, precision='auto', **kwargs):
+        return read_lammps_dump(AL31_PATH, elements=['Al'] * 31,
+                                timestep=1.0, quiet=True,
+                                precision=precision, **kwargs)
+
+    def test_auto_stores_fp64(self):
+        traj = self._read()
+        self.assertEqual(traj.get_positions().dtype, np.float64)
+
+    def test_fp32_stores_fp32(self):
+        traj = self._read('fp32')
+        self.assertEqual(traj.get_positions().dtype, np.float32)
+        self.assertEqual(traj.get_array('cells').dtype, np.float32)
+        self.assertEqual(traj.float_dtype, np.float32)
+
+    def test_fp32_is_the_rounding_of_the_fp64_read(self):
+        """Cast after the conversion factors, so the stored value is
+        the fp64 result rounded once rather than a product of two
+        roundings."""
+        wide = self._read('fp64', units='metal')
+        narrow = self._read('fp32', units='metal')
+        np.testing.assert_array_equal(
+            narrow.get_positions(),
+            wide.get_positions().astype(np.float32))
+
+    def test_an_integer_column_keeps_its_dtype(self):
+        traj = self._read('fp32', additional_keywords_dump=['id'])
+        self.assertEqual(traj.get_array('id').dtype.kind, 'i')
+
+    def test_fp32_survives_a_save_and_load(self):
+        traj = self._read('fp32')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'traj.tar.gz')
+            traj.save(path)
+            back = Trajectory.load_file(path)
+        self.assertEqual(back.get_positions().dtype, np.float32)
+
+    def test_an_unknown_precision_is_refused(self):
+        with self.assertRaises(ValueError):
+            self._read('single')
+
+    def test_the_parser_offers_it(self):
+        args = lammps_parser().parse_args([AL31_PATH, '--precision', 'fp32'])
+        self.assertEqual(args.precision, 'fp32')
+        self.assertEqual(
+            lammps_parser().parse_args([AL31_PATH]).precision, 'auto')
+
+
+class TestPrecisionOfChangingAtoms(unittest.TestCase):
+    """The ragged path stores what it was asked for too, which the
+    hard-coded fp64 in StructureList.from_frames would otherwise undo
+    -- the cast runs after it."""
+
+    _BOX = ('ITEM: BOX BOUNDS pp pp pp\n'
+            '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+
+    def test_fp32_reaches_a_structure_list(self):
+        header = 'ITEM: ATOMS id type xu yu zu vx vy vz\n'
+        frames = [['1 1 0.0 0.0 0.0 0.1 0.0 0.0',
+                   '2 1 1.0 1.0 1.0 0.0 0.1 0.0'],
+                  ['1 1 0.1 0.0 0.0 0.1 0.0 0.0']]
+        text = ''
+        for istep, body in enumerate(frames):
+            text += ('ITEM: TIMESTEP\n{}\nITEM: NUMBER OF ATOMS\n{}\n'
+                     .format(istep, len(body))
+                     + self._BOX + header
+                     + ''.join(line + '\n' for line in body))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'ragged.lammpstrj')
+            with open(path, 'w') as fh:
+                fh.write(text)
+            structures = read_lammps_dump(
+                path, types=['H'], quiet=True,
+                on_changing_atoms='structures', precision='fp32')
+        self.assertIsInstance(structures, StructureList)
+        self.assertEqual(structures.get_array('positions').dtype,
+                         np.float32)
+        self.assertEqual(structures.get_array('velocities').dtype,
+                         np.float32)
+
+
 if __name__ == '__main__':
     unittest.main()

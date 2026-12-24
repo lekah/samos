@@ -141,6 +141,35 @@ class AttributedArray:
         """
         self._arrays[arrayname] *= float(value)
 
+    @property
+    def float_dtype(self):
+        """
+        The precision the floating-point arrays are stored at, as one
+        value: the widest of them, so that a mixed set is reported as
+        the dtype that holds all of it.
+
+        :returns: A numpy dtype, ``float64`` when nothing float is set.
+        """
+        dtypes = [array.dtype for array in self._arrays.values()
+                  if array.dtype.kind == 'f']
+        if not dtypes:
+            return np.dtype(np.float64)
+        return max(dtypes, key=lambda d: d.itemsize)
+
+    def cast_float_arrays(self, dtype):
+        """
+        Narrow or widen every floating-point array in place.
+
+        Only the float arrays are touched, which is what keeps the
+        offsets, the type labels, the boundary conditions and any
+        integer column read from a dump at the dtype they need.
+
+        :param dtype: The dtype to store them at.
+        """
+        for name, array in list(self._arrays.items()):
+            if array.dtype.kind == 'f':
+                self._arrays[name] = array.astype(dtype, copy=False)
+
     def save(self, filename):
         """
         Saves the trajectory instance to tarfile.

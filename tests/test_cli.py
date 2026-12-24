@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 from argparse import ArgumentTypeError
@@ -46,8 +47,8 @@ def _write_extxyz(path, nstep=120, seed=0):
     degenerate.
     """
     rng = np.random.default_rng(seed)
-    cell = np.eye(3) * 6.0
-    start = rng.random((8, 3)) * 6.0
+    cell = np.eye(3) * 10.0
+    start = rng.random((8, 3)) * 10.0
     walk = start + np.cumsum(
         rng.normal(scale=0.05, size=(nstep, 8, 3)), axis=0)
     images = []
@@ -434,7 +435,7 @@ class TestMixedStructures(CLITestCase):
 
     def test_an_ordinary_trajectory_still_loads_for_every_command(self):
         cli.main_msd([self.traj_path, '--timestep', '1', '-q',
-                      '--t-start-fit', '1', '--t-end-fit', '2',
+                      '--t-start-fit', '5', '--t-end-fit', '20',
                       '--t-unit', 'dt', '--write', self.out('msd.csv')])
         self.assertTrue(os.path.exists(self.out('msd.csv')))
 
@@ -596,6 +597,64 @@ class TestTrajectoryOnlyOptions(CLITestCase):
 def _parser_help(builder):
     """The --help text of a command parser, as a single string."""
     return builder().format_help()
+
+
+class TestPrecisionFlag(CLITestCase):
+    """One --precision, read on both sides: it decides what the
+    trajectory is stored at and what the correlations are computed at.
+    rdf and adf do not take _traj_parser, so it is not offered there."""
+
+    def test_the_correlation_commands_take_it(self):
+        for parser in (cli._parser_msd(), cli._parser_vaf(),
+                       cli._parser_vdos()):
+            self.assertEqual(
+                parser.parse_args([self.traj_path]).precision, 'auto')
+            self.assertEqual(
+                parser.parse_args(
+                    [self.traj_path, '--precision', 'fp32']).precision,
+                'fp32')
+
+    def test_rdf_and_adf_do_not(self):
+        for parser in (cli._parser_rdf(), cli._parser_adf()):
+            with _silence_argparse(), self.assertRaises(SystemExit):
+                parser.parse_args(
+                    [self.traj_path, '-r', '3', '--precision', 'fp32'])
+
+    def test_an_unknown_value_is_refused(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli._parser_msd().parse_args(
+                [self.traj_path, '--precision', 'single'])
+
+    def test_fp32_narrows_what_is_loaded(self):
+        args = cli._parser_vdos().parse_args(
+            [self.traj_path, '--timestep', '1', '--precision', 'fp32'])
+        self.assertEqual(cli._prepare(args).float_dtype, np.float32)
+
+    def test_auto_leaves_the_file_alone(self):
+        args = cli._parser_vdos().parse_args(
+            [self.traj_path, '--timestep', '1'])
+        self.assertEqual(cli._prepare(args).float_dtype, np.float64)
+
+    def test_vdos_runs_in_fp32(self):
+        cli.main_vdos([self.traj_path, '--timestep', '1',
+                       '--compute-velocities', '--precision', 'fp32', '-q',
+                       '--write', self.out('vdos32.csv')])
+        self.assert_csv(self.out('vdos32.csv'),
+                        'frequency_THz,vdos_Li,vdos_O')
+
+    def test_msd_in_fp32_still_runs_and_says_it_used_fp64(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            cli.main_msd([self.traj_path, '--timestep', '1', '-n', '2',
+                          '--t-unit', 'dt', '-ts', '5', '-te', '20', '-q',
+                          '--precision', 'fp32',
+                          '--write', self.out('msd32.csv')])
+        self.assert_csv(self.out('msd32.csv'), 't_fs,msd_Li_A2,msd_O_A2')
+        self.assertEqual(
+            [str(w.message) for w in caught
+             if 'precision' in str(w.message)],
+            ['--precision fp32 was requested, but the MSD kernel needs '
+             'to run at fp64; computing at fp64.'])
 
 
 if __name__ == '__main__':
