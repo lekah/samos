@@ -562,7 +562,8 @@ class TestTrajectoryOnlyOptions(CLITestCase):
     run time.
     """
 
-    TRAJECTORY_ONLY = ('--timestep', '--recenter', '--compute-velocities')
+    TRAJECTORY_ONLY = ('--timestep', '--recenter', '--compute-velocities',
+                       '--ignore-positions')
     PER_FRAME = ('rdf', 'adf')
 
     def test_the_per_frame_commands_do_not_offer_them(self):
@@ -655,6 +656,75 @@ class TestPrecisionFlag(CLITestCase):
              if 'precision' in str(w.message)],
             ['--precision fp32 was requested, but the MSD kernel needs '
              'to run at fp64; computing at fp64.'])
+
+
+class TestIgnorePositions(CLITestCase):
+    """
+    The VAF and the VDOS read the velocities alone, so the positions
+    can be left in the dump file.
+    """
+
+    def _dump(self, path, with_positions=True, nstep=40, nat=4):
+        """Write a dump of *nat* atoms, two Li and two O, carrying
+        velocities and optionally positions."""
+        rng = np.random.default_rng(7)
+        columns = ['id', 'type']
+        if with_positions:
+            columns += ['xu', 'yu', 'zu']
+        columns += ['vx', 'vy', 'vz']
+        header = 'ITEM: ATOMS ' + ' '.join(columns) + '\n'
+        box = ('ITEM: BOX BOUNDS pp pp pp\n'
+               '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+        with open(path, 'w') as fh:
+            for istep in range(nstep):
+                fh.write('ITEM: TIMESTEP\n{}\n'
+                         'ITEM: NUMBER OF ATOMS\n{}\n'.format(istep, nat)
+                         + box + header)
+                for iat in range(nat):
+                    values = [str(iat + 1), str(1 + iat % 2)]
+                    if with_positions:
+                        values += ['{:.4f}'.format(v) for v
+                                   in rng.random(3) * 10.0]
+                    values += ['{:.4f}'.format(v) for v
+                               in rng.normal(0, .01, 3)]
+                    fh.write(' '.join(values) + '\n')
+        return path
+
+    def test_the_flag_drops_them_whatever_the_format(self):
+        args = cli._parser_vdos().parse_args(
+            [self.traj_path, '--timestep', '1', '--ignore-positions'])
+        self.assertFalse(cli._prepare(args).has_positions)
+
+    def test_vdos_runs_on_a_dump_whose_positions_are_ignored(self):
+        path = self._dump(os.path.join(self.tmpdir, 'both.lammpstrj'))
+        cli.main_vdos([path, '--timestep', '1', '-q',
+                       '--lammps-types', 'Li', 'O', '--ignore-positions',
+                       '--write', self.out('vdos.csv')])
+        self.assert_csv(self.out('vdos.csv'),
+                        'frequency_THz,vdos_Li,vdos_O')
+
+    def test_vaf_runs_on_a_dump_that_never_held_them(self):
+        path = self._dump(os.path.join(self.tmpdir, 'vel.lammpstrj'),
+                          with_positions=False)
+        cli.main_vaf([path, '--timestep', '1', '-q', '--t-unit', 'dt',
+                      '-ts', '5', '-te', '20',
+                      '--lammps-types', 'Li', 'O',
+                      '--write', self.out('vaf.csv')])
+        self.assert_csv(self.out('vaf.csv'),
+                        't_fs,vaf_Li_A2fs-2,vaf_O_A2fs-2')
+
+    def test_msd_refuses_the_flag(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli.main_msd([self.traj_path, '--timestep', '1',
+                          '--ignore-positions'])
+
+    def test_recentering_a_trajectory_without_them_says_why(self):
+        path = self._dump(os.path.join(self.tmpdir, 'vel.lammpstrj'),
+                          with_positions=False)
+        with self.assertRaises(ValueError) as ctx:
+            cli.main_vdos([path, '--timestep', '1', '-q', '--recenter',
+                           '--lammps-types', 'Li', 'O'])
+        self.assertIn('--recenter', str(ctx.exception))
 
 
 if __name__ == '__main__':

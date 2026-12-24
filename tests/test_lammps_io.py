@@ -17,8 +17,10 @@ Two trajectory files from examples/data/ are used:
 """
 
 import os
+import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 
 import numpy as np
 from samos.io.lammps import (
@@ -161,15 +163,17 @@ class TestDumpErrorPaths(unittest.TestCase):
         self.assertEqual(traj.nat, 2)
         self.assertEqual(traj.nstep, 1)
 
-    def test_missing_positions_raises_instead_of_exiting(self):
+    def test_a_dump_without_positions_reads_what_is_there(self):
         """Regression: this called sys.exit(1), killing the interpreter
-        of any program that imported the module."""
-        path = self._write('ITEM: ATOMS id type vx vy vz\n')
-        with self.assertRaises(TypeError) as cm:
-            read_lammps_dump(path, types=['H'], quiet=True)
-        # the message must name what was missing and what was found
-        self.assertIn('position', str(cm.exception).lower())
-        self.assertIn('vx', str(cm.exception))
+        of any program that imported the module. It then raised, until
+        the VAF and the VDOS were allowed to run without positions."""
+        traj = read_lammps_dump(
+            self._write('ITEM: ATOMS id type vx vy vz\n'),
+            types=['H'], quiet=True)
+        self.assertFalse(traj.has_positions)
+        self.assertEqual(traj.nat, 2)
+        self.assertEqual(traj.nstep, 1)
+        self.assertEqual(traj.get_velocities().shape, (1, 2, 3))
 
     def test_malformed_triclinic_box_reports_parse_error(self):
         """Regression: the handler printed an unbound `idim`, so it
@@ -669,6 +673,136 @@ class TestPrecisionOfChangingAtoms(unittest.TestCase):
                          np.float32)
         self.assertEqual(structures.get_array('velocities').dtype,
                          np.float32)
+
+
+class TestWithoutPositions(unittest.TestCase):
+    """
+    Positions are not mandatory: a dump may leave the columns out, and
+    --ignore-positions throws away the ones that are there.  Either way
+    the velocities, forces and cells are read as usual.
+    """
+
+    _BOX = ('ITEM: BOX BOUNDS pp pp pp\n'
+            '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+
+    def _dump(self, header, frames):
+        """Write *frames*, one list of atom lines each, under *header*."""
+        text = ''
+        for istep, body in enumerate(frames):
+            text += ('ITEM: TIMESTEP\n{}\nITEM: NUMBER OF ATOMS\n{}\n'
+                     .format(istep, len(body))
+                     + self._BOX + header
+                     + ''.join(line + '\n' for line in body))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, 'dump.lammpstrj')
+        with open(path, 'w') as fh:
+            fh.write(text)
+        return path
+
+    def _velocities_only(self, nstep=3):
+        return self._dump(
+            'ITEM: ATOMS id type vx vy vz\n',
+            [['1 1 0.1 0.0 0.0', '2 1 0.0 0.1 0.0'] for _ in range(nstep)])
+
+    def _both(self, nstep=3):
+        return self._dump(
+            'ITEM: ATOMS id type xu yu zu vx vy vz\n',
+            [['1 1 0.0 0.0 0.0 0.1 0.0 0.0',
+              '2 1 1.0 1.0 1.0 0.0 0.1 0.0'] for _ in range(nstep)])
+
+    def test_the_reference_structure_still_knows_the_atoms(self):
+        traj = read_lammps_dump(self._velocities_only(), types=['H'],
+                                quiet=True)
+        self.assertEqual(list(traj.atoms.get_chemical_symbols()),
+                         ['H', 'H'])
+        np.testing.assert_allclose(np.array(traj.cell),
+                                   np.eye(3) * 10.0)
+
+    def test_forces_alone_are_read(self):
+        traj = read_lammps_dump(
+            self._dump('ITEM: ATOMS id type fx fy fz\n',
+                       [['1 1 0.1 0.0 0.0', '2 1 0.0 0.1 0.0']] * 2),
+            types=['H'], quiet=True)
+        self.assertFalse(traj.has_positions)
+        self.assertEqual(traj.get_forces().shape, (2, 2, 3))
+
+    def test_a_dump_of_cells_alone_is_read(self):
+        """Nothing per atom at all, which leaves the cell of every
+        frame -- what an analysis of its fluctuations reads."""
+        traj = read_lammps_dump(
+            self._dump('ITEM: ATOMS id type\n', [['1 1', '2 1']] * 4),
+            types=['H'], quiet=True)
+        self.assertFalse(traj.has_positions)
+        self.assertEqual(traj.nstep, 4)
+        self.assertEqual(traj.get_cells().shape, (4, 3, 3))
+
+    def test_ignore_positions_drops_the_columns_that_are_there(self):
+        traj = read_lammps_dump(self._both(), types=['H'], quiet=True,
+                                ignore_positions=True)
+        self.assertFalse(traj.has_positions)
+        self.assertEqual(traj.get_velocities().shape, (3, 2, 3))
+
+    def test_ignoring_them_changes_nothing_else(self):
+        kept = read_lammps_dump(self._both(), types=['H'], quiet=True)
+        dropped = read_lammps_dump(self._both(), types=['H'], quiet=True,
+                                   ignore_positions=True)
+        self.assertTrue(kept.has_positions)
+        np.testing.assert_array_equal(dropped.get_velocities(),
+                                      kept.get_velocities())
+        np.testing.assert_array_equal(dropped.get_cells(),
+                                      kept.get_cells())
+        self.assertEqual(dropped.nstep, kept.nstep)
+
+    def test_the_frame_count_is_still_honoured(self):
+        """nsteps and skip used to count the positions read."""
+        traj = read_lammps_dump(self._velocities_only(nstep=5),
+                                types=['H'], quiet=True, nsteps=2)
+        self.assertEqual(traj.nstep, 2)
+        traj = read_lammps_dump(self._velocities_only(nstep=5),
+                                types=['H'], quiet=True, skip=3)
+        self.assertEqual(traj.nstep, 2)
+
+    def test_it_survives_save_and_load(self):
+        traj = read_lammps_dump(self._velocities_only(), types=['H'],
+                                quiet=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'traj.tar.gz')
+            traj.save(path)
+            loaded = Trajectory.load_file(path)
+        self.assertFalse(loaded.has_positions)
+        self.assertEqual(loaded.nstep, 3)
+        np.testing.assert_array_equal(loaded.get_velocities(),
+                                      traj.get_velocities())
+
+    def test_a_structure_list_cannot_be_built_without_them(self):
+        path = self._dump(
+            'ITEM: ATOMS id type xu yu zu vx vy vz\n',
+            [['1 1 0.0 0.0 0.0 0.1 0.0 0.0',
+              '2 1 1.0 1.0 1.0 0.0 0.1 0.0'],
+             ['1 1 0.1 0.0 0.0 0.1 0.0 0.0']])
+        with self.assertRaises(ValueError) as cm:
+            read_lammps_dump(path, types=['H'], quiet=True,
+                             ignore_positions=True,
+                             on_changing_atoms='structures')
+        self.assertIn('StructureList', str(cm.exception))
+
+    def test_the_parser_offers_the_flag(self):
+        args = lammps_parser().parse_args(['dump.lammpstrj'])
+        self.assertFalse(args.ignore_positions)
+        args = lammps_parser().parse_args(['dump.lammpstrj',
+                                           '--ignore-positions'])
+        self.assertTrue(args.ignore_positions)
+
+    def test_the_two_exports_that_need_them_are_refused(self):
+        for extra in (['--changing-atoms', 'structures'],
+                      ['--save-extxyz'],
+                      ['-o', 'out.extxyz']):
+            with self.assertRaises(SystemExit, msg=str(extra)):
+                with open(os.devnull, 'w') as devnull:
+                    with redirect_stderr(devnull):
+                        lammps_main([self._velocities_only(), '-t', 'H',
+                                     '--ignore-positions'] + extra)
 
 
 if __name__ == '__main__':

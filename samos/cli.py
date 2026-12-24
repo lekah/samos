@@ -196,7 +196,8 @@ def _changing_atoms_policy(changing_atoms, allow_structures):
 def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                     lammps_elements=None, lammps=False, units=None,
                     allow_structures=False, changing_atoms=None,
-                    precision='auto', quiet=False):
+                    precision='auto', ignore_positions=False,
+                    quiet=False):
     """
     Load a trajectory from *trajectory_path* and return a
     :class:`~samos.trajectory.Trajectory` instance.
@@ -244,6 +245,10 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         Precision to store the float arrays at: ``'fp32'``,
         ``'fp64'``, or ``'auto'`` (the default), which keeps whatever
         the file holds and stores fp64 for a LAMMPS dump.
+    :param bool ignore_positions:
+        Whether to drop the positions.  What is left carries the
+        velocities, forces and cells, which is all the VAF and the
+        VDOS read.  For a LAMMPS dump the columns are not read at all.
     :param bool quiet:
         Whether to silence what the LAMMPS reader prints about the
         columns and the cell it found.
@@ -264,6 +269,7 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                                     units=units,
                                     on_changing_atoms=policy,
                                     precision=precision,
+                                    ignore_positions=ignore_positions,
                                     quiet=quiet)
         except ChangingAtomsInDump as exc:
             if policy != 'error':
@@ -318,6 +324,8 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
     dtype = parse_precision(precision)
     if dtype is not None:
         traj.cast_float_arrays(dtype)
+    if ignore_positions and traj.has_positions:
+        traj.remove_array('positions')
     return traj
 
 
@@ -897,6 +905,12 @@ def _traj_parser():
              'through single-precision FFTs; the MSD is computed at '
              'fp64 regardless and says so. auto follows the file.')
     p.add_argument(
+        '--ignore-positions', action='store_true',
+        help='Do not keep the positions. The VAF and the VDOS are '
+             'computed from the velocities alone, so dropping the '
+             'positions halves what the trajectory costs in memory; '
+             'for a LAMMPS dump the columns are not read at all.')
+    p.add_argument(
         '--compute-velocities', action='store_true',
         dest='compute_velocities',
         help='Compute velocities from positions using the Verlet finite-'
@@ -1124,6 +1138,8 @@ def _prepare_frames(args, allow_structures=True):
                              changing_atoms=args.changing_atoms,
                              precision=getattr(args, 'precision',
                                                'auto'),
+                             ignore_positions=getattr(
+                                 args, 'ignore_positions', False),
                              quiet=args.quiet)
 
     if args.index is not None:
@@ -1155,6 +1171,16 @@ def _prepare(args):
 
     traj = _prepare_frames(args, allow_structures=False)
 
+    if not traj.has_positions:
+        asked = [flag for flag, value in
+                 (('--recenter', args.recenter),
+                  ('--compute-velocities', args.compute_velocities))
+                 if value]
+        if asked:
+            raise ValueError(
+                '{} needs the positions, which this trajectory does '
+                'not hold.'.format(' and '.join(asked)))
+
     if args.recenter:
         traj.recenter()
 
@@ -1173,7 +1199,12 @@ def _output_kwargs(args):
 
 def main_msd(argv=None):
     """Entry point of the ``samos-msd`` command."""
-    args = _parser_msd().parse_args(argv)
+    parser = _parser_msd()
+    args = parser.parse_args(argv)
+    if args.ignore_positions:
+        parser.error(
+            '--ignore-positions cannot be used with samos-msd, which '
+            'is computed from the positions.')
     run_msd(_prepare(args), stepsize=args.stepsize, nblocks=args.nblocks,
             t_start_fit=args.t_start_fit, t_end_fit=args.t_end_fit,
             t_unit=args.t_unit, precision=args.precision,

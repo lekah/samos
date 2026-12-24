@@ -701,6 +701,11 @@ class DynamicsAnalyzer:
             calculate_msd_specific_atoms_max_stats,
             get_com_positions)
         timestep_fs, trajectories = self._require_trajectories()
+        for itraj, trajectory in enumerate(trajectories):
+            if not trajectory.has_positions:
+                raise ValueError(
+                    'Trajectory {} holds no positions, which the MSD '
+                    'is computed from.'.format(itraj))
 
         p = self._get_running_params(
             timestep_fs, t_unit=t_unit,

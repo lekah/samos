@@ -477,7 +477,27 @@ class Trajectory(StructureList):
                        check_nat=self.nat, check_nstep=True,
                        wanted_shape_len=3, wanted_shape_2=3)
 
+    @property
+    def has_positions(self):
+        """
+        Whether positions are stored.  A dump read without them holds
+        the velocities, forces and cells alone.
+
+        :returns: True when a positions array is set.
+        """
+        return self._POSITIONS_KEY in self._arrays
+
     def get_positions(self):
+        """
+        :returns: The positions, shape (nstep, nat, 3), in Angstrom.
+        :raises ValueError: If no positions are stored.
+        """
+        if not self.has_positions:
+            raise ValueError(
+                'This trajectory holds no positions. Reading it '
+                'without them leaves the velocities, forces and cells, '
+                'and anything that follows an atom through the cell '
+                'needs the positions.')
         return self.get_array(self._POSITIONS_KEY)
 
     def set_velocities(self, array, check_existing=False):
@@ -625,6 +645,10 @@ class Trajectory(StructureList):
         """
         assert isinstance(index, (int, np.int64)
                           ), 'step index has to be an integer'
+        if not self.has_positions:
+            raise ValueError(
+                'This trajectory holds no positions, so its frames '
+                'cannot be handed out as structures.')
         return attach_arrays(
             self.atoms.copy(),
             {name: array[index] for name, array in self._arrays.items()},

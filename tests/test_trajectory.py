@@ -487,5 +487,73 @@ class TestConstructorArguments(unittest.TestCase):
             AttributedArray(array=[1, 2, 3])
 
 
+class TestWithoutPositions(unittest.TestCase):
+    """
+    A trajectory of velocities alone, which a dump read without its
+    position columns gives.  The VAF and the VDOS run on it; everything
+    that follows an atom through the cell says why it cannot.
+    """
+
+    def _trajectory(self, nstep=6, nat=3):
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        rng = np.random.default_rng(3)
+        t = Trajectory(atoms=Atoms('H' * nat, cell=np.eye(3) * 10),
+                       timestep=1.)
+        t.set_velocities(rng.normal(0, .1, (nstep, nat, 3)))
+        return t
+
+    def test_it_knows_it_has_none(self):
+        t = self._trajectory()
+        self.assertFalse(t.has_positions)
+        self.assertEqual(t.nstep, 6)
+        self.assertEqual(t.nat, 3)
+
+    def test_asking_for_them_says_why(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._trajectory().get_positions()
+        self.assertIn('no positions', str(ctx.exception))
+
+    def test_the_two_that_derive_from_them_are_refused(self):
+        t = self._trajectory()
+        with self.assertRaises(ValueError):
+            t.recenter()
+        with self.assertRaises(ValueError):
+            t.calculate_velocities_from_positions(overwrite=True)
+
+    def test_no_frame_is_handed_out_as_a_structure(self):
+        t = self._trajectory()
+        for call in (lambda: t.get_step_atoms(0),
+                     lambda: t.get_ase_trajectory()):
+            with self.assertRaises(ValueError) as ctx:
+                call()
+            self.assertIn('no positions', str(ctx.exception))
+
+    def test_slicing_keeps_what_is_there(self):
+        import numpy as np
+        t = self._trajectory()
+        sliced = t.slice_steps(slice(None, None, 2))
+        self.assertFalse(sliced.has_positions)
+        self.assertEqual(sliced.nstep, 3)
+        np.testing.assert_array_equal(sliced.get_velocities(),
+                                      t.get_velocities()[::2])
+
+    def test_it_survives_save_and_load(self):
+        import os
+        import tempfile
+        import numpy as np
+        from samos.trajectory import Trajectory
+        t = self._trajectory()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'traj.tar.gz')
+            t.save(path)
+            loaded = Trajectory.load_file(path)
+        self.assertFalse(loaded.has_positions)
+        self.assertEqual(loaded.nstep, 6)
+        np.testing.assert_array_equal(loaded.get_velocities(),
+                                      t.get_velocities())
+
+
 if __name__ == '__main__':
     unittest.main()

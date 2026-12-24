@@ -99,7 +99,7 @@ Time values are plain floats; the unit is set with `--t-unit`
 
 ### Options that need a real trajectory
 
-These four are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`,
+These five are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`,
 but **not** by `samos-rdf` or `samos-adf`.  A timestep presumes the
 frames are a time series, and recentering and deriving velocities both
 presume that atom *i* is the same atom in every frame.  The RDF and the
@@ -112,6 +112,7 @@ offer them.
 | `--recenter` | Subtract centre-of-mass motion before analysis |
 | `--compute-velocities` | Derive velocities from positions (Verlet formula) |
 | `--precision {auto,fp32,fp64}` | Precision to read and compute at (default `auto`) |
+| `--ignore-positions` | Keep the velocities, forces and cells, drop the positions |
 
 `-n/--nblocks N` splits the trajectory into N blocks and is accepted by
 `samos-msd`, `samos-vaf` and `samos-vdos`.  It is not accepted by
@@ -213,6 +214,35 @@ Only the floor overriding a request is worth a line, and reading an fp32 traject
 
 No result array's dtype depends on the flag.
 The per-atom correlations run at the precision asked for, but every accumulator they are summed into is fp64 and is stored as such, so a CSV or a saved `TimeSeries` reads the same either way.
+
+### Trajectories without positions
+
+The VAF and the VDOS are computed from the velocities alone, so the positions need not be there.
+A dump whose header has no `x/y/z` columns reads as it stands, and `--ignore-positions` throws away the columns that are there -- for a dump they are not even parsed.
+Together with `--precision fp32` this quarters what a velocity trajectory costs.
+
+```bash
+# Analyse a dump that carries positions, keeping only the velocities
+samos-vdos traj.lammpstrj --lammps --timestep 10 \
+    --ignore-positions --precision fp32
+
+# Write one out once, analyse it many times
+python -m samos.io.lammps traj.lammpstrj --types Li Ge P S \
+    --ignore-positions --precision fp32 -o vel.tar.gz
+```
+
+Nothing else about the read changes: the velocities, forces, cells, thermo columns and `-a` columns are all still there, the reference structure still names the atoms, and the frame count, `--skip` and `--nsteps` all mean what they meant.
+A dump holding nothing per atom at all reads as the cell of every frame, which is what an analysis of its fluctuations needs.
+
+What needs the positions says so:
+
+| Asked for | What happens |
+|-----------|--------------|
+| `samos-msd --ignore-positions` | Refused when the arguments are parsed |
+| `samos-msd` on a trajectory stored without them | `ValueError` naming the trajectory |
+| `--recenter`, `--compute-velocities` | `ValueError` naming the flag |
+| `--ignore-positions` with `--changing-atoms structures` or an extxyz export | Refused when the arguments are parsed |
+| `get_step_atoms`, `get_ase_trajectory` | `ValueError`, so no frame is written out with coordinates of zero |
 
 ### Selecting frames
 
@@ -398,6 +428,8 @@ unit is set once per call via `t_unit` (`'fs'`, `'ps'`, or `'dt'`).
 `get_msd`, `get_vaf` and `get_power_spectrum` each take `precision=`, with the same three values and the same floor as the flag.
 `read_lammps_dump` and `cli.load_trajectory` take it too, where it decides only what gets stored.
 `AttributedArray.cast_float_arrays(dtype)` narrows or widens an existing trajectory in place, and `float_dtype` reports what one holds.
+
+`read_lammps_dump` and `cli.load_trajectory` take `ignore_positions=`, and `Trajectory.has_positions` says whether a trajectory holds any.
 
 ### Frames that do not share their atoms
 

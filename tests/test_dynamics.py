@@ -1045,5 +1045,40 @@ class TestPrecision(unittest.TestCase):
                       precision='single')
 
 
+class TestWithoutPositions(unittest.TestCase):
+    """The VAF and the VDOS read the velocities alone, so a trajectory
+    read without its positions is enough for them."""
+
+    def _trajectory(self, nstep=400, nat=6, seed=5):
+        rng = np.random.default_rng(seed)
+        t = Trajectory(atoms=Atoms('H2O2Li2', cell=np.eye(3) * 10),
+                       timestep=1.)
+        t.set_velocities(rng.normal(0, .1, (nstep, nat, 3)))
+        return t
+
+    def _analyzer(self, *trajectories):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        return DynamicsAnalyzer(trajectories=list(trajectories),
+                                verbosity=0)
+
+    def test_the_vaf_runs(self):
+        vaf = self._analyzer(self._trajectory()).get_vaf(
+            t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        self.assertTrue(any(name.startswith('vaf_isotropic')
+                            for name in vaf.get_arraynames()))
+
+    def test_the_power_spectrum_runs(self):
+        vdos = self._analyzer(self._trajectory()).get_power_spectrum(
+            nr_of_blocks=2)
+        self.assertTrue(vdos.get_arraynames())
+
+    def test_the_msd_says_what_is_missing(self):
+        d = self._analyzer(self._trajectory(), self._trajectory(seed=6))
+        with self.assertRaises(ValueError) as ctx:
+            d.get_msd(t_end_fit=100, t_unit='dt', nr_of_blocks=2)
+        self.assertIn('no positions', str(ctx.exception))
+        self.assertIn('0', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

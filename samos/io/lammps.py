@@ -54,15 +54,11 @@ def get_position_indices(header_list, quiet=False):
             if postfix in ('s', '') and not quiet:
                 print('Warning: I am not unwrapping positions,'
                       ' this is not yet implemented')
-            return postfix, idc
+            return True, postfix, idc
     if 'xsu' in header_list:
         raise NotImplementedError('Do not support scaled'
                                   ' unwrapped coordinates')
-
-    raise TypeError(
-        'No position columns found in the dump header ({}). Expected '
-        'x/y/z (wrapped), xs/ys/zs (scaled) or xu/yu/zu '
-        '(unwrapped).'.format(header_list))
+    return False, None, None
 
 
 def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
@@ -150,13 +146,16 @@ def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
             type_idx = None
         # Let the error propagate: this used to call sys.exit(1), which
         # kills the interpreter of any program importing this module.
-        postype, posids = get_position_indices(header_list, quiet=quiet)
+        has_pos, postype, posids = get_position_indices(
+            header_list, quiet=quiet)
         if not quiet:
-            print('Positions are given as: {}'.format(
-                {'u': 'unwrapped', 's': 'Scaled (wrapped)',
-                 '': 'Wrapped'}[postype]))
-        if not quiet:
-            print('Position indices are: {}'.format(posids))
+            if has_pos:
+                print('Positions are given as: {}'.format(
+                    {'u': 'unwrapped', 's': 'Scaled (wrapped)',
+                     '': 'Wrapped'}[postype]))
+                print('Position indices are: {}'.format(posids))
+            else:
+                print('Positions were not found')
         has_vel, velids = get_indices(header_list, 'v')
         if has_vel:
             if not quiet:
@@ -179,8 +178,9 @@ def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
                                      f'header ({header_list})')
                 additional_ids.append(header_list.index(kw))
 
-        return (nat, atomid_idx, element_idx, type_idx, postype,
-                posids, has_vel, velids, has_frc, frcids, additional_ids)
+        return (nat, atomid_idx, element_idx, type_idx, has_pos,
+                postype, posids, has_vel, velids, has_frc, frcids,
+                additional_ids)
     else:
         return nat, timestep, cell
 
@@ -525,6 +525,7 @@ def read_lammps_dump(filename, elements=None,
                      thermo_file=None, thermo_pe=None, thermo_stress=None,
                      thermo_keywords=[], save_extxyz=False, outfile=None,
                      ignore_forces=False, ignore_velocities=False,
+                     ignore_positions=False,
                      skip=0, l_conv=1.0, f_conv=1.0, e_conv=1.0,
                      s_conv=1.0, v_conv=1.0,
                      additional_keywords_dump=[], quiet=False,
@@ -557,6 +558,11 @@ def read_lammps_dump(filename, elements=None,
     :param outfile: output file name, will write trajectory by default
     :param ignore_forces: ignore forces even if written in dump
     :param ignore_velocities: ignore velocities even if written in dump
+    :param ignore_positions:
+        Ignore positions even if written in dump.  A trajectory without
+        them carries the velocities, forces and cells alone, which the
+        VAF, the VDOS and anything read from the cell are computed
+        from.
     :param skip: skip first n steps
     :param l_conv: length conversion factor to Angstrom (positions, cells)
     :param f_conv: force conversion factor to eV/Angstrom
@@ -634,7 +640,7 @@ def read_lammps_dump(filename, elements=None,
         # first doing a check
         lines = [next(f) for _ in range(9)]
         (nat_must, atomid_idx, element_idx, type_idx,
-         postype, posids, has_vel, velids,
+         has_pos, postype, posids, has_vel, velids,
          has_frc, frcids, additional_ids_dump) = read_step_info(
             lines, lidx=0, start=True,
             additional_kw=additional_keywords_dump, quiet=quiet)
@@ -643,6 +649,8 @@ def read_lammps_dump(filename, elements=None,
             has_frc = False
         if ignore_velocities:
             has_vel = False
+        if ignore_positions:
+            has_pos = False
         # The body of the first frame is not read here any more: it
         # served only to name the atoms, and that now happens frame by
         # frame in the loop below, from each frame's own body.
@@ -720,16 +728,25 @@ def read_lammps_dump(filename, elements=None,
                          'first frame held: {}. Stopping there, so the '
                          'rest of the file is not read and the '
                          'trajectory returned holds {} frame(s).'.format(
-                             iframe, filename, mismatch, len(positions)))
+                             iframe, filename, mismatch, len(timesteps)))
                     break
                 else:
+                    if not has_pos:
+                        raise ValueError(
+                            'The frames of {} do not all hold the same '
+                            'atoms, and reading them as a StructureList '
+                            'needs the positions, which were not read. '
+                            'Read the dump with its position '
+                            'columns.'.format(filename))
                     ragged = True
                     if symbols is None:
                         symbols = symbols_for(body, sorting_key)
 
-            pos = np.array(body[:, posids], dtype=float)[sorting_key]
             if iframe >= skip and iframe % istep == 0:
-                positions.append(pos_2_absolute(cell, pos, postype))
+                if has_pos:
+                    pos = np.array(
+                        body[:, posids], dtype=float)[sorting_key]
+                    positions.append(pos_2_absolute(cell, pos, postype))
                 timesteps.append(timestep_)
                 cells.append(cell)
                 if ragged:
@@ -748,7 +765,7 @@ def read_lammps_dump(filename, elements=None,
                         np.array(body[:, idx_add],
                                  dtype=_dump_column_dtype(kw))[
                                      sorting_key])
-                if nsteps is not None and len(positions) >= nsteps:
+                if nsteps is not None and len(timesteps) >= nsteps:
                     if not quiet:
                         print(f'Reached nsteps={nsteps}, stopping')
                     break
@@ -778,11 +795,12 @@ def read_lammps_dump(filename, elements=None,
         print(f'Creating Trajectory of length {len(timesteps)}')
     symbols = symbols_first
     try:
-        atoms = Atoms(symbols, positions[0], cell=cells[0], pbc=True)
-        traj = Trajectory(atoms=atoms,
-                          positions=positions, cells=cells)
+        atoms = Atoms(symbols, positions[0] if has_pos else None,
+                      cell=cells[0], pbc=True)
+        traj = Trajectory(atoms=atoms, cells=cells)
     except KeyError:
         traj = Trajectory(types=symbols, cells=cells)
+    if has_pos:
         traj.set_positions(positions)
     if has_vel:
         traj.set_velocities(velocities)
@@ -883,6 +901,12 @@ def _build_parser():
     parser.add_argument('--save-extxyz',
                         action='store_true',
                         help='save extxyz instead of traj')
+    parser.add_argument('--ignore-positions',
+                        action='store_true',
+                        help='Ignore positions in dump file. The '
+                             'trajectory then holds the velocities, '
+                             'forces and cells alone, which is all the '
+                             'VAF and the VDOS need.')
     parser.add_argument('--ignore-velocities',
                         action='store_true',
                         help='Ignore velocities in dump file')
@@ -934,6 +958,16 @@ def main(argv=None):
             parser.error(
                 '--units cannot be combined with individual conversion '
                 'flags: ' + ', '.join(manual))
+    if args.ignore_positions:
+        if args.on_changing_atoms == 'structures':
+            parser.error(
+                '--ignore-positions cannot be combined with '
+                '--changing-atoms structures, which builds every frame '
+                'from its positions.')
+        if args.save_extxyz or (args.outfile or '').endswith('extxyz'):
+            parser.error(
+                '--ignore-positions cannot be combined with an extxyz '
+                'export, which writes the coordinates of every frame.')
     return read_lammps_dump(**vars(args))
 
 
