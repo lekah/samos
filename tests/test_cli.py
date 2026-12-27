@@ -820,6 +820,97 @@ class TestRigidBodyMotion(CLITestCase):
         self.assertNotIn('--recenter to', printed)
 
 
+class TestSpeciesValidation(CLITestCase):
+    """
+    A species named on the command line but absent from the file used
+    to reach the analysis, where it became a CSV of nan, a dimension
+    mismatch or an IndexError.
+    """
+
+    def test_msd_refuses_a_species_that_is_not_there(self):
+        with self.assertRaises(ValueError) as caught:
+            cli.main_msd([self.traj_path, '--timestep', '1', '-q',
+                          '--t-unit', 'dt', '-ts', '5', '-te', '20',
+                          '--species', 'Na',
+                          '--write', self.out('msd.csv')])
+        message = str(caught.exception)
+        self.assertIn('Na', message)
+        self.assertIn('Li', message)
+        self.assertFalse(os.path.exists(self.out('msd.csv')))
+
+    def test_vdos_refuses_it_too(self):
+        with self.assertRaises(ValueError):
+            cli.main_vdos([self.traj_path, '--timestep', '1', '-q',
+                           '--compute-velocities', '--species', 'Na'])
+
+    def test_rdf_refuses_half_of_a_pair(self):
+        with self.assertRaises(ValueError):
+            cli.main_rdf([self.traj_path, '-r', '4', '-b', '20', '-q',
+                          '--species-pairs', 'Li-Na'])
+
+    def test_adf_refuses_a_center(self):
+        with self.assertRaises(ValueError):
+            cli.main_adf([self.traj_path, '-r', '3', '-b', '20', '-q',
+                          '--centers', 'Na'])
+
+    def test_adf_refuses_a_member_of_a_triplet(self):
+        with self.assertRaises(ValueError):
+            cli.main_adf([self.traj_path, '-r', '3', '-b', '20', '-q',
+                          '--species-triplets', 'O-Na-O'])
+
+    def test_adf_refuses_a_bond_cutoff_species(self):
+        with self.assertRaises(ValueError):
+            cli.main_adf([self.traj_path, '-b', '20', '-q',
+                          '--bonds', 'Na-O:1.0:2.0'])
+
+    def test_a_pair_needs_two_species(self):
+        with self.assertRaises(ValueError) as caught:
+            cli.main_rdf([self.traj_path, '-r', '4', '-b', '20', '-q',
+                          '--species-pairs', 'LiO'])
+        self.assertIn('A-B', str(caught.exception))
+
+    def test_the_species_that_are_there_can_be_analysed_alone(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            cli.main_msd([self.traj_path, '--timestep', '1', '-q',
+                          '--t-unit', 'dt', '-ts', '5', '-te', '20',
+                          '--species', 'Li', 'Na',
+                          '--allow-missing-species',
+                          '--write', self.out('msd.csv')])
+        self.assert_csv(self.out('msd.csv'), 't_fs,msd_Li_A2')
+        self.assertIn('Na', printed.getvalue())
+
+    def test_a_file_holding_none_of_them_is_skipped(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            cli.main_msd([self.traj_path, '--timestep', '1', '-q',
+                          '--species', 'Na', '--allow-missing-species',
+                          '--write', self.out('msd.csv')])
+        self.assertFalse(os.path.exists(self.out('msd.csv')))
+        self.assertIn('Na', printed.getvalue())
+
+    def test_a_skipped_file_is_reported_even_when_quiet(self):
+        """
+        What was not computed is not progress output, so --quiet does
+        not silence it.
+        """
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            cli.main_rdf([self.traj_path, '-r', '4', '-b', '20', '-q',
+                          '--species-pairs', 'Li-Na', 'Li-O',
+                          '--allow-missing-species',
+                          '--write', self.out('rdf.csv')])
+        self.assert_csv(self.out('rdf.csv'), 'radius_A,rdf_Li_O,int_Li_O')
+        self.assertIn('Li-Na', printed.getvalue())
+
+    def test_the_check_runs_after_relabelling(self):
+        cli.main_msd([self.traj_path, '--timestep', '1', '-q',
+                      '--t-unit', 'dt', '-ts', '5', '-te', '20',
+                      '--transform-species', 'X', '--species', 'X',
+                      '--write', self.out('msd.csv')])
+        self.assert_csv(self.out('msd.csv'), 't_fs,msd_X_A2')
+
+
 if __name__ == '__main__':
     # This file's argparse usage/error text (tested deliberately, see
     # TestFlags etc.) is bulky enough to bury unittest's own OK/FAILED

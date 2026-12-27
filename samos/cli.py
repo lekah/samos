@@ -19,6 +19,7 @@ Commands: msd, vaf, vdos, rdf, adf.
 
 import sys
 from argparse import ArgumentParser, ArgumentTypeError
+from functools import wraps
 from warnings import warn
 
 import numpy as np
@@ -604,7 +605,7 @@ def run_rdf(traj, stepsize=1, species=None, species_pairs=None,
             '--species-pairs and --species are mutually exclusive')
 
     if species_pairs is not None:
-        pairs = [sp.split('-') for sp in species_pairs]
+        pairs = [_dash_parts(sp, 2) for sp in species_pairs]
     elif species is not None:
         pairs = pairs_with_other_species(traj, species)
     else:
@@ -720,12 +721,7 @@ def run_adf(traj, stepsize=1, centers=None, species_triplets=None,
     if species_triplets is not None:
         triplets = []
         for t in species_triplets:
-            parts = t.split('-')
-            if len(parts) != 3:
-                raise ValueError(
-                    "Triplet must be A-B-C with the center species in "
-                    "the middle (e.g. O-Si-O), got '{}'.".format(t))
-            triplets.append(tuple(parts))
+            triplets.append(tuple(_dash_parts(t, 3)))
 
     # Species selection priority: triplets > centers > species (top-level)
     effective_centers = centers
@@ -843,6 +839,13 @@ def _frames_parser():
     p.add_argument(
         '--write', metavar='FILE',
         help='Write results to FILE as CSV (one column per species).')
+    p.add_argument(
+        '--allow-missing-species', action='store_true',
+        dest='allow_missing_species',
+        help='Do not stop at a species named here that the file does '
+             'not contain: analyse the rest, and write nothing at all '
+             'if the file contains none of them. For a loop over '
+             'trajectories of different composition.')
     p.add_argument(
         '--transform-species', metavar='SYMBOL', default=None,
         dest='transform_species',
@@ -1109,6 +1112,117 @@ def _parser_adf():
     return p
 
 
+class NoSpeciesLeft(Exception):
+    """
+    Raised when every species asked for is absent from the file and
+    ``--allow-missing-species`` says to carry on anyway.  The command
+    writes nothing and exits 0, so a shell loop over many trajectories
+    goes on to the next one.
+    """
+
+
+def _skips_a_file(main):
+    """
+    Let an entry point end quietly when there is nothing left to
+    analyse.
+    """
+    @wraps(main)
+    def wrapper(argv=None):
+        try:
+            return main(argv)
+        except NoSpeciesLeft as exc:
+            print(exc)
+    return wrapper
+
+
+# Number of species in a dash-separated token -> what it must read
+# like, for the error message.
+_TOKEN_FORMS = {
+    2: ('Pair', 'A-B', 'Li-O'),
+    3: ('Triplet', 'A-B-C with the center species in the middle',
+        'O-Si-O'),
+}
+
+
+def _dash_parts(token, nparts):
+    """
+    The species named in a dash-separated *token*.
+
+    :param int nparts: How many of them there must be.  One means the
+        token is a single symbol and is returned as it stands.
+    :returns: List of chemical symbols.
+    """
+    if nparts == 1:
+        return [token]
+    parts = token.split('-')
+    if len(parts) != nparts:
+        name, form, example = _TOKEN_FORMS[nparts]
+        raise ValueError("{} must be {} (e.g. {}), got '{}'.".format(
+            name, form, example, token))
+    return parts
+
+
+# Flag -> its namespace attribute, the species per token, and whether
+# the token carries cutoffs after a colon.
+_SPECIES_FLAGS = (
+    ('--species', 'species', 1, False),
+    ('--species-pairs', 'species_pairs', 2, False),
+    ('--centers', 'centers', 1, False),
+    ('--species-triplets', 'species_triplets', 3, False),
+    ('--bonds', 'bonds', 2, True),
+)
+
+
+def _check_species(frames, args):
+    """
+    Refuse a species named on the command line that the frames do not
+    contain, or drop it under ``--allow-missing-species``.
+
+    Must run after any relabelling, so that it sees the species the
+    analysis will see.  A token naming several species, such as a pair
+    or a triplet, is dropped whole.
+
+    :param frames:
+        :class:`~samos.structurelist.StructureList` or
+        :class:`~samos.trajectory.Trajectory` that was read.
+    :param args: The parsed :class:`argparse.Namespace`.  The species
+        flags are rewritten on it with what is left.
+    :raises ValueError: A species is missing and may not be dropped.
+    :raises NoSpeciesLeft: A flag is left with nothing to analyse.
+    """
+    present = set(frames.get_species())
+    allow = getattr(args, 'allow_missing_species', False)
+    for flag, attr, nparts, cutoffs in _SPECIES_FLAGS:
+        tokens = getattr(args, attr, None)
+        if not tokens:
+            continue
+        kept, dropped = [], []
+        for token in tokens:
+            spec = token.split(':')[0] if cutoffs else token
+            if set(_dash_parts(spec, nparts)) <= present:
+                kept.append(token)
+            else:
+                dropped.append(token)
+        if not dropped:
+            continue
+        contained = ', '.join(sorted(present))
+        if not allow:
+            raise ValueError(
+                '{} names {}, which this trajectory does not contain. '
+                'It contains {}. Pass --allow-missing-species to allow '
+                'missing species.'.format(
+                    flag, ', '.join(dropped), contained))
+        if not kept:
+            raise NoSpeciesLeft(
+                'Nothing to analyse: {} names {}, and this trajectory '
+                'contains only {}.'.format(
+                    flag, ', '.join(dropped), contained))
+        print('Dropping {} from {}, which this trajectory does not '
+              'contain: it contains {}.'.format(
+                  ', '.join(dropped), flag, contained))
+        setattr(args, attr, kept)
+
+
 def _prepare_frames(args, allow_structures=True):
     """
     Load the frames named on the command line and apply the
@@ -1150,6 +1264,8 @@ def _prepare_frames(args, allow_structures=True):
 
     if args.transform_species:
         frames.transform_species(args.transform_species)
+
+    _check_species(frames, args)
 
     return frames
 
@@ -1232,6 +1348,7 @@ def _output_kwargs(args):
                 verbosity=0 if args.quiet else 1)
 
 
+@_skips_a_file
 def main_msd(argv=None):
     """Entry point of the ``samos-msd`` command."""
     parser = _parser_msd()
@@ -1246,6 +1363,7 @@ def main_msd(argv=None):
             **_output_kwargs(args))
 
 
+@_skips_a_file
 def main_vaf(argv=None):
     """Entry point of the ``samos-vaf`` command."""
     args = _parser_vaf().parse_args(argv)
@@ -1257,6 +1375,7 @@ def main_vaf(argv=None):
             precision=args.precision, **_output_kwargs(args))
 
 
+@_skips_a_file
 def main_vdos(argv=None):
     """Entry point of the ``samos-vdos`` command."""
     args = _parser_vdos().parse_args(argv)
@@ -1265,6 +1384,7 @@ def main_vdos(argv=None):
              precision=args.precision, **_output_kwargs(args))
 
 
+@_skips_a_file
 def main_rdf(argv=None):
     """Entry point of the ``samos-rdf`` command."""
     args = _parser_rdf().parse_args(argv)
@@ -1274,6 +1394,7 @@ def main_rdf(argv=None):
             **_output_kwargs(args))
 
 
+@_skips_a_file
 def main_adf(argv=None):
     """Entry point of the ``samos-adf`` command."""
     args = _parser_adf().parse_args(argv)

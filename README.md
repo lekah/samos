@@ -91,6 +91,7 @@ Time values are plain floats; the unit is set with `--t-unit`
 | `--units SYSTEM` | Convert arrays from a named unit system to samos internal units |
 | `-i/--index SLICE` | Analyse only these frames, e.g. `::10` or `500:1500:2` |
 | `--species SYM ...` | Restrict analysis to these chemical symbols |
+| `--allow-missing-species` | Drop a requested species the file does not contain instead of stopping |
 | `--transform-species SYM` | Relabel all atoms as SYM |
 | `--write FILE` | Write results to a CSV file |
 | `--plot` | Show the plot interactively |
