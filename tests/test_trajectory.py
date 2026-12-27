@@ -704,5 +704,54 @@ class TestRemoveAngularMomentum(unittest.TestCase):
             traj.get_velocities(), np.repeat(velocities[None], 5, axis=0))
 
 
+class TestWrappedPositions(unittest.TestCase):
+    """
+    Everything that follows an atom from one frame to the next, or
+    takes a centre of mass, refuses positions that are wrapped into
+    the cell.  The velocities themselves are unaffected and are still
+    served.
+    """
+
+    def _trajectory(self, nstep=10, nat=4, seed=3, wrapped=True):
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        rng = np.random.default_rng(seed)
+        return Trajectory(
+            atoms=Atoms('H2O2', cell=np.eye(3) * 10, pbc=True),
+            timestep=1.,
+            positions=rng.random((nstep, nat, 3)) * 10,
+            velocities=rng.normal(0, .01, (nstep, nat, 3)),
+            positions_wrapped=wrapped)
+
+    def test_deriving_velocities_refuses_them(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._trajectory().calculate_velocities_from_positions(
+                overwrite=True)
+        self.assertIn('wrapped', str(ctx.exception))
+        self.assertIn('ix iy iz', str(ctx.exception))
+
+    def test_recentering_refuses_them(self):
+        with self.assertRaises(ValueError):
+            self._trajectory().recenter()
+
+    def test_removing_the_angular_momentum_refuses_them(self):
+        with self.assertRaises(ValueError):
+            self._trajectory().get_velocities(
+                remove_angular_momentum=True)
+
+    def test_the_velocities_themselves_are_still_served(self):
+        traj = self._trajectory()
+        self.assertEqual(traj.get_velocities().shape, (10, 4, 3))
+
+    def test_the_positions_themselves_are_still_served(self):
+        traj = self._trajectory()
+        self.assertEqual(traj.get_positions().shape, (10, 4, 3))
+
+    def test_an_unmarked_trajectory_is_left_alone(self):
+        traj = self._trajectory(wrapped=False)
+        self.assertFalse(traj.positions_wrapped)
+        traj.recenter()
+        traj.get_velocities(remove_angular_momentum=True)
 if __name__ == '__main__':
     unittest.main()

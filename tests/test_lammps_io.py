@@ -20,6 +20,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stderr
 
 import numpy as np
@@ -805,6 +806,176 @@ class TestWithoutPositions(unittest.TestCase):
                     with redirect_stderr(devnull):
                         lammps_main([self._velocities_only(), '-t', 'H',
                                      '--ignore-positions'] + extra)
+
+
+class TestWrappedPositions(unittest.TestCase):
+    """
+    A dump of wrapped positions is unwrapped from its image flags where
+    it has them, and marked as wrapped where it does not.  An atom that
+    crosses a cell face is the case that tells the two apart: its
+    position jumps by a cell vector, and anything that follows it from
+    one frame to the next reads that jump as a displacement.
+    """
+
+    _ORTHO_BOX = ('ITEM: BOX BOUNDS pp pp pp\n'
+                  '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+    _TRICLINIC_BOX = ('ITEM: BOX BOUNDS xy xz yz pp pp pp\n'
+                      '0.0 10.0 1.0\n0.0 10.0 2.0\n0.0 10.0 3.0\n')
+    _CELL = np.array([[10., 0., 0.], [1., 10., 0.], [2., 3., 10.]])
+
+    def _dump(self, columns, frames, box=None):
+        """
+        Write a dump of one atom, one frame per entry of *frames*.
+
+        :param str columns: The names after ``ITEM: ATOMS``.
+        :param frames: One sequence of column values per frame, the
+            atom id excluded.
+        """
+        import tempfile
+        box = self._ORTHO_BOX if box is None else box
+        text = ''
+        for values in frames:
+            text += ('ITEM: TIMESTEP\n0\n'
+                     'ITEM: NUMBER OF ATOMS\n1\n'
+                     + box
+                     + 'ITEM: ATOMS id ' + columns + '\n'
+                     + '1 ' + ' '.join(str(v) for v in values) + '\n')
+        fh = tempfile.NamedTemporaryFile('w', suffix='.lammpstrj',
+                                         delete=False)
+        fh.write(text)
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def _read(self, path, **kwargs):
+        kwargs.setdefault('quiet', True)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return read_lammps_dump(path, types=['H'], **kwargs)
+
+    def test_image_flags_unwrap_the_positions(self):
+        """The atom leaves the cell at x and comes back at 0.5, one
+        cell on."""
+        traj = self._read(self._dump(
+            'type x y z ix iy iz',
+            [[1, 9.5, 1.0, 1.0, 0, 0, 0],
+             [1, 0.5, 1.0, 1.0, 1, 0, 0]]))
+        np.testing.assert_allclose(
+            traj.get_positions(),
+            [[[9.5, 1.0, 1.0]], [[10.5, 1.0, 1.0]]])
+        self.assertFalse(traj.positions_wrapped)
+
+    def test_negative_image_flags_unwrap_the_other_way(self):
+        traj = self._read(self._dump(
+            'type x y z ix iy iz',
+            [[1, 0.5, 1.0, 1.0, 0, 0, 0],
+             [1, 9.5, 1.0, 1.0, -1, 0, 0]]))
+        np.testing.assert_allclose(
+            traj.get_positions(),
+            [[[0.5, 1.0, 1.0]], [[-0.5, 1.0, 1.0]]])
+
+    def test_image_flags_unwrap_along_the_cell_vectors(self):
+        """A tilted cell is left by one cell vector, not by one edge
+        length, so the y and z components move as well."""
+        traj = self._read(self._dump(
+            'type x y z ix iy iz',
+            [[1, 1.0, 9.5, 1.0, 0, 1, 1]],
+            box=self._TRICLINIC_BOX))
+        expected = np.array([1.0, 9.5, 1.0]) + np.array([0, 1, 1]).dot(
+            self._CELL)
+        np.testing.assert_allclose(traj.get_positions()[0, 0], expected)
+
+    def test_scaled_positions_are_unwrapped_with_their_image_flags(self):
+        traj = self._read(self._dump(
+            'type xs ys zs ix iy iz',
+            [[1, 0.05, 0.1, 0.1, 1, 0, 0]]))
+        np.testing.assert_allclose(traj.get_positions()[0, 0],
+                                   [10.5, 1.0, 1.0])
+
+    def test_scaled_unwrapped_positions_are_read(self):
+        """xsu ysu zsu raised NotImplementedError; it is the scaled
+        form of xu yu zu and needs no image flags."""
+        traj = self._read(self._dump('type xsu ysu zsu',
+                                     [[1, 1.05, 0.1, 0.1]]))
+        np.testing.assert_allclose(traj.get_positions()[0, 0],
+                                   [10.5, 1.0, 1.0])
+        self.assertFalse(traj.positions_wrapped)
+
+    def test_an_unwrapped_dump_is_not_marked(self):
+        traj = self._read(self._dump('type xu yu zu',
+                                     [[1, 9.5, 1.0, 1.0]]))
+        self.assertFalse(traj.positions_wrapped)
+
+    def test_a_dump_without_image_flags_is_marked_and_read(self):
+        """The positions are kept as they stand: the RDF and the ADF
+        wrap them anyway, and only what follows an atom is refused."""
+        traj = self._read(self._dump(
+            'type x y z', [[1, 9.5, 1.0, 1.0], [1, 0.5, 1.0, 1.0]]))
+        self.assertTrue(traj.positions_wrapped)
+        np.testing.assert_allclose(
+            traj.get_positions(), [[[9.5, 1.0, 1.0]], [[0.5, 1.0, 1.0]]])
+
+    def test_scaled_positions_without_image_flags_are_marked(self):
+        traj = self._read(self._dump('type xs ys zs',
+                                     [[1, 0.95, 0.1, 0.1]]))
+        self.assertTrue(traj.positions_wrapped)
+        np.testing.assert_allclose(traj.get_positions()[0, 0],
+                                   [9.5, 1.0, 1.0])
+
+    def test_the_warning_is_not_silenced_by_a_quiet_read(self):
+        """Reading positions that cannot be unwrapped is worth saying
+        even to a caller who asked for a quiet read, as truncating a
+        dump already is."""
+        path = self._dump('type x y z', [[1, 9.5, 1.0, 1.0]])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            read_lammps_dump(path, types=['H'], quiet=True)
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any('ix iy iz' in m for m in messages), messages)
+
+    def test_ignoring_the_positions_leaves_nothing_to_warn_about(self):
+        path = self._dump('type x y z vx vy vz',
+                          [[1, 9.5, 1.0, 1.0, 0.1, 0.0, 0.0]])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            traj = read_lammps_dump(path, types=['H'], quiet=True,
+                                    ignore_positions=True)
+        self.assertFalse(traj.positions_wrapped)
+        self.assertEqual([str(w.message) for w in caught], [])
+
+    def test_the_mark_survives_a_save_and_load(self):
+        import tempfile
+        traj = self._read(self._dump('type x y z',
+                                     [[1, 9.5, 1.0, 1.0]]))
+        path = os.path.join(tempfile.mkdtemp(), 'traj.tar.gz')
+        traj.save(path)
+        self.assertTrue(Trajectory.load_file(path).positions_wrapped)
+
+    def test_the_mark_survives_slicing(self):
+        traj = self._read(self._dump(
+            'type x y z', [[1, 9.5, 1.0, 1.0]] * 4))
+        self.assertTrue(traj.slice_steps(slice(0, 2)).positions_wrapped)
+
+    def test_a_structure_list_is_marked_as_well(self):
+        """The ragged path stores the positions of its frames itself,
+        so it has to say the same thing about them."""
+        import tempfile
+        frames = (('1 1 9.5 1.0 1.0\n',),
+                  ('1 1 9.5 1.0 1.0\n', '2 1 0.5 1.0 1.0\n'))
+        text = ''
+        for lines in frames:
+            text += ('ITEM: TIMESTEP\n0\n'
+                     'ITEM: NUMBER OF ATOMS\n{}\n'.format(len(lines))
+                     + self._ORTHO_BOX
+                     + 'ITEM: ATOMS id type x y z\n' + ''.join(lines))
+        fh = tempfile.NamedTemporaryFile('w', suffix='.lammpstrj',
+                                         delete=False)
+        fh.write(text)
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        structures = self._read(fh.name, on_changing_atoms='structures')
+        self.assertIsInstance(structures, StructureList)
+        self.assertTrue(structures.positions_wrapped)
 
 
 if __name__ == '__main__':

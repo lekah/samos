@@ -646,5 +646,19 @@ class TestPeriodicImages(unittest.TestCase):
             self.assertNotIn('every periodic image', buffer.getvalue())
 
 
+class TestWrappedPositions(unittest.TestCase):
+    """The RDF wraps every position into the cell itself, so a
+    trajectory marked as holding wrapped positions is no obstacle to
+    it."""
+
+    def test_the_rdf_runs_on_wrapped_positions(self):
+        rng = np.random.default_rng(3)
+        traj = Trajectory(
+            atoms=Atoms('H2O2', cell=np.eye(3) * 10, pbc=True),
+            timestep=1.,
+            positions=rng.random((10, 4, 3)) * 10,
+            positions_wrapped=True)
+        res = RDF(structures=traj, verbosity=0).run(radius=4.0, nbins=20)
+        self.assertTrue(res.get_arraynames())
 if __name__ == '__main__':
     unittest.main()

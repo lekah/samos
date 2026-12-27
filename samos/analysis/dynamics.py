@@ -706,6 +706,8 @@ class DynamicsAnalyzer:
                 raise ValueError(
                     'Trajectory {} holds no positions, which the MSD '
                     'is computed from.'.format(itraj))
+            trajectory.require_unwrapped_positions(
+                'The MSD of trajectory {}'.format(itraj))
 
         p = self._get_running_params(
             timestep_fs, t_unit=t_unit,

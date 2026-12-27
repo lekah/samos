@@ -112,6 +112,7 @@ class StructureList(AttributedArray):
     _POT_ENER_KEY = 'potential_energy'
     _STRESS_KEY = 'stress'
     _ARRAY_KINDS_KEY = 'array_kinds'
+    _POSITIONS_WRAPPED_KEY = 'positions_wrapped'
 
     # Which stored arrays are indexed by atom and which by frame.
     # Slicing has to know: a per-atom array is cut with the offsets, a
@@ -466,6 +467,48 @@ class StructureList(AttributedArray):
     def get_species(self):
         """Sorted unique chemical symbols over every frame."""
         return np.unique(self.get_array(self._TYPES_KEY))
+
+    @property
+    def positions_wrapped(self):
+        """
+        Whether the positions are stored wrapped into the cell, so
+        that an atom leaving it reappears on the other side.
+
+        False where nothing says otherwise, which is what a file
+        written before the mark existed reads back as.
+        """
+        return bool(self._attrs.get(self._POSITIONS_WRAPPED_KEY, False))
+
+    def set_positions_wrapped(self, wrapped):
+        """
+        Record whether the stored positions are wrapped into the cell.
+
+        The reader sets this for a dump of wrapped positions that
+        carries no image flags to unwrap them with.  Set it False to
+        analyse such positions anyway, which is sound as long as no
+        atom crosses a cell face.
+
+        :param bool wrapped: Whether they are wrapped.
+        """
+        self.set_attr(self._POSITIONS_WRAPPED_KEY, bool(wrapped))
+
+    def require_unwrapped_positions(self, what):
+        """
+        Refuse an analysis that cannot read wrapped positions.
+
+        :param str what: What needs them, named in the message.
+        :raises ValueError: If the positions are wrapped.
+        """
+        if not self.positions_wrapped:
+            return
+        raise ValueError(
+            '{} needs positions that are not wrapped into the cell, '
+            'but these are wrapped, so an atom that leaves the cell '
+            'reappears on the other side and the jump is read as a '
+            'displacement. Dump ix iy iz alongside x y z, or dump xu '
+            'yu zu, to read them unwrapped. Call '
+            'set_positions_wrapped(False) to analyse them as they '
+            'stand.'.format(what))
 
     @property
     def has_fixed_cell(self):

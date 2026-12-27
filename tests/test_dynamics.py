@@ -1080,5 +1080,51 @@ class TestWithoutPositions(unittest.TestCase):
         self.assertIn('0', str(ctx.exception))
 
 
+class TestWrappedPositions(unittest.TestCase):
+    """
+    The MSD refuses a trajectory whose positions are wrapped into the
+    cell: an atom that leaves it reappears on the other side, and the
+    jump is read as a displacement.  A dump of wrapped positions used
+    to give a plausible diffusion coefficient 63% too high.
+    """
+
+    def _trajectory(self, nstep=40, nat=4, seed=3, wrapped=True):
+        rng = np.random.default_rng(seed)
+        return Trajectory(
+            atoms=Atoms('H2O2', cell=np.eye(3) * 10, pbc=True),
+            timestep=1.,
+            positions=rng.random((nstep, nat, 3)) * 10,
+            velocities=rng.normal(0, .01, (nstep, nat, 3)),
+            positions_wrapped=wrapped)
+
+    def _analyzer(self, traj):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        return DynamicsAnalyzer(trajectories=[traj], verbosity=0)
+
+    def test_the_msd_refuses_them(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._analyzer(self._trajectory()).get_msd(
+                t_end_fit=20, t_unit='dt')
+        self.assertIn('wrapped', str(ctx.exception))
+        self.assertIn('ix iy iz', str(ctx.exception))
+
+    def test_the_vaf_and_the_vdos_still_run(self):
+        """Neither reads the positions, so neither is affected."""
+        d = self._analyzer(self._trajectory())
+        self.assertTrue(
+            d.get_vaf(t_end_fit=20, t_unit='dt').get_arraynames())
+        self.assertTrue(d.get_power_spectrum().get_arraynames())
+
+    def test_an_unmarked_trajectory_is_left_alone(self):
+        msd = self._analyzer(self._trajectory(wrapped=False)).get_msd(
+            t_end_fit=20, t_unit='dt')
+        self.assertTrue(msd.get_arraynames())
+
+    def test_the_mark_can_be_overridden(self):
+        """For a caller who knows no atom crosses a cell face."""
+        traj = self._trajectory()
+        traj.set_positions_wrapped(False)
+        self.assertTrue(self._analyzer(traj).get_msd(
+            t_end_fit=20, t_unit='dt').get_arraynames())
 if __name__ == '__main__':
     unittest.main()

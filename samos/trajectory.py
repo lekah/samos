@@ -72,7 +72,8 @@ class Trajectory(StructureList):
 
     def __init__(self, *, atoms=None, types=None, timestep=None,
                  positions=None, velocities=None, forces=None,
-                 stress=None, pot_energies=None, cells=None, **kwargs):
+                 stress=None, pot_energies=None, cells=None,
+                 positions_wrapped=None, **kwargs):
         """
         Instantiate a trajectory.  Every keyword corresponds to the
         set-method of the same name and may be given in any
@@ -100,6 +101,8 @@ class Trajectory(StructureList):
         :param array-like pot_energies: Shape (nstep,), eV.
         :param array-like cells: Shape (nstep, 3, 3), or a single
             (3, 3) cell to broadcast over all steps, in Angstrom.
+        :param bool positions_wrapped: Whether *positions* are wrapped
+            into the cell; see :meth:`set_positions_wrapped`.
         :raises TypeError: On an unrecognised keyword argument.
         """
         self._atoms = None
@@ -124,6 +127,8 @@ class Trajectory(StructureList):
             self.set_pot_energies(pot_energies)
         if cells is not None:
             self.set_cells(cells)
+        if positions_wrapped is not None:
+            self.set_positions_wrapped(positions_wrapped)
 
     @classmethod
     def from_atoms(cls, atoms_list, timestep_fs=None, add_arrays=None):
@@ -533,6 +538,8 @@ class Trajectory(StructureList):
             if not overwrite:
                 raise Exception('I am overwriting an existing velocity array'
                                 'Pass overwrite=True to allow')
+        self.require_unwrapped_positions(
+            'Computing velocities from positions')
         pos = self.get_positions()
         timestep_fs = self.get_timestep()
         vel_first = (pos[1] - pos[0]) / timestep_fs
@@ -570,6 +577,7 @@ class Trajectory(StructureList):
         vel = self.get_array(self._VELOCITIES_KEY)
         if not remove_angular_momentum:
             return vel
+        self.require_unwrapped_positions('Removing the angular momentum')
 
         pos = self.get_positions()        # (nstep, nat, 3)
         masses = self.atoms.get_masses()  # (nat,)
@@ -747,6 +755,7 @@ class Trajectory(StructureList):
             If given, the trajectory will be centered on the
             center of mass of that sublattice.
         """
+        self.require_unwrapped_positions('Recentering')
         # masses are either set to 1.0 (all) or to the actual masses
         # of the atoms
         # Setting to 1 means that the mass is not accounted for and the

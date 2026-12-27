@@ -44,20 +44,28 @@ def get_indices(header_list, prefix='', postfix=''):
     return True, idc
 
 
-def get_position_indices(header_list, quiet=False):
-    # Unwrapped positions u, # scaled positions s
-    # wrapped positions given as x y z
-    for postfix in ('u', 's', ''):
+#: The position columns LAMMPS writes, in the order they are looked
+#: for, against what they hold.  The two wrapped ones need the image
+#: flags to say which image of itself an atom is at.
+POSITION_TYPES = {'su': 'Scaled unwrapped',
+                  'u': 'Unwrapped',
+                  's': 'Scaled (wrapped)',
+                  '': 'Wrapped'}
+WRAPPED_POSITION_TYPES = ('s', '')
+
+
+def get_position_indices(header_list):
+    """
+    Find the position columns of a dump header.
+
+    :returns: ``(found, postype, indices)``, *postype* being the key
+        into :data:`POSITION_TYPES` naming what the columns hold.
+    """
+    for postfix in POSITION_TYPES:
         found, idc = get_indices(header_list, prefix='',
                                  postfix=postfix)
         if found:
-            if postfix in ('s', '') and not quiet:
-                print('Warning: I am not unwrapping positions,'
-                      ' this is not yet implemented')
             return True, postfix, idc
-    if 'xsu' in header_list:
-        raise NotImplementedError('Do not support scaled'
-                                  ' unwrapped coordinates')
     return False, None, None
 
 
@@ -146,14 +154,18 @@ def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
             type_idx = None
         # Let the error propagate: this used to call sys.exit(1), which
         # kills the interpreter of any program importing this module.
-        has_pos, postype, posids = get_position_indices(
-            header_list, quiet=quiet)
+        has_pos, postype, posids = get_position_indices(header_list)
+        has_img, imgids = get_indices(header_list, 'i')
+        if not has_img:
+            imgids = None
         if not quiet:
             if has_pos:
                 print('Positions are given as: {}'.format(
-                    {'u': 'unwrapped', 's': 'Scaled (wrapped)',
-                     '': 'Wrapped'}[postype]))
+                    POSITION_TYPES[postype]))
                 print('Position indices are: {}'.format(posids))
+                if imgids is not None:
+                    print('Image flags found at indices: {}'.format(
+                        imgids))
             else:
                 print('Positions were not found')
         has_vel, velids = get_indices(header_list, 'v')
@@ -179,8 +191,8 @@ def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
                 additional_ids.append(header_list.index(kw))
 
         return (nat, atomid_idx, element_idx, type_idx, has_pos,
-                postype, posids, has_vel, velids, has_frc, frcids,
-                additional_ids)
+                postype, posids, imgids, has_vel, velids, has_frc,
+                frcids, additional_ids)
     else:
         return nat, timestep, cell
 
@@ -217,14 +229,28 @@ def read_body(f, nat, lidx=0):
     return np.array(rows)
 
 
-def pos_2_absolute(cell, pos, postype):
+def pos_2_absolute(cell, pos, postype, images=None):
     """
     Transforming positions to absolute positions
+
+    :param cell: This frame's cell, its rows the lattice vectors.
+    :param pos: The position columns as read.
+    :param str postype: A key of :data:`POSITION_TYPES`.
+    :param images: The ix/iy/iz columns, or None where the dump has
+        none.  Each counts the cells an atom has travelled, so adding
+        them puts the atom at the image it is actually at.
     """
-    if postype in ('u', 'w', ''):
-        return pos
-    elif postype == 's':
+    if postype not in WRAPPED_POSITION_TYPES:
+        # Unwrapped already, whatever the image flags say.
+        images = None
+    if postype in ('s', 'su'):
+        if images is not None:
+            pos = pos + images
         return pos.dot(cell)
+    elif postype in ('u', 'w', ''):
+        if images is not None:
+            return pos + images.dot(cell)
+        return pos
     else:
         raise RuntimeError(f"Unknown postype '{postype}'")
 
@@ -476,7 +502,7 @@ def _thermo_arrays(thermo_file, timesteps, thermo_pe=None,
 
 def _build_structure_list(filename, positions, types, cells,
                           per_atom=None, per_frame=None, conversions=None,
-                          dtype=np.float64,
+                          dtype=np.float64, positions_wrapped=False,
                           outfile=None, save_extxyz=False, quiet=False):
     """
     Assemble the frames of a dump that is not a trajectory.
@@ -491,10 +517,14 @@ def _build_structure_list(filename, positions, types, cells,
     :param dict conversions: Unit factors for
         :meth:`~samos.structurelist.StructureList.apply_unit_conversion`.
     :param dtype: The precision to store the float arrays at.
+    :param bool positions_wrapped: Whether the positions are wrapped
+        into the cell.
     :returns: A :class:`~samos.structurelist.StructureList`.
     """
     structures = StructureList.from_frames(positions, types, cells,
                                            pbc=True)
+    if positions_wrapped:
+        structures.set_positions_wrapped(True)
     for name, values in (per_atom or {}).items():
         structures.set_per_atom_array(name, values)
     for name, values in (per_frame or {}).items():
@@ -533,8 +563,11 @@ def read_lammps_dump(filename, elements=None,
                      on_changing_atoms='error', precision='auto'):
     """
     Read a filedump from lammps.
-    It expects atomid to be printed, and positions
-    to be given in scaled or unwrapped coordinates
+    It expects atomid to be printed.
+    Positions are read from xu/xsu (unwrapped), xs (scaled) or x
+    (wrapped); the two wrapped forms are unwrapped from the ix iy iz
+    columns where the dump has them, and the trajectory is marked as
+    holding wrapped positions where it does not.
     :param filename: lammps dump file to read
     :param elements: list of elements to use
     :param elements_file:
@@ -640,7 +673,7 @@ def read_lammps_dump(filename, elements=None,
         # first doing a check
         lines = [next(f) for _ in range(9)]
         (nat_must, atomid_idx, element_idx, type_idx,
-         has_pos, postype, posids, has_vel, velids,
+         has_pos, postype, posids, imgids, has_vel, velids,
          has_frc, frcids, additional_ids_dump) = read_step_info(
             lines, lidx=0, start=True,
             additional_kw=additional_keywords_dump, quiet=quiet)
@@ -651,6 +684,19 @@ def read_lammps_dump(filename, elements=None,
             has_vel = False
         if ignore_positions:
             has_pos = False
+        positions_wrapped = (has_pos and imgids is None
+                             and postype in WRAPPED_POSITION_TYPES)
+        if positions_wrapped:
+            # Warned rather than printed: analysing a trajectory whose
+            # atoms jump across the cell is worth saying even when the
+            # caller asked for a quiet read.
+            warn('The positions in {} are wrapped into the cell and the '
+                 'dump holds no ix iy iz columns to unwrap them with, '
+                 'so an atom that leaves the cell reappears on the '
+                 'other side. The trajectory is marked accordingly and '
+                 'the MSD, recentering and velocities derived from '
+                 'positions will refuse it. Dump ix iy iz alongside, '
+                 'or dump xu yu zu.'.format(filename))
         # The body of the first frame is not read here any more: it
         # served only to name the atoms, and that now happens frame by
         # frame in the loop below, from each frame's own body.
@@ -746,7 +792,15 @@ def read_lammps_dump(filename, elements=None,
                 if has_pos:
                     pos = np.array(
                         body[:, posids], dtype=float)[sorting_key]
-                    positions.append(pos_2_absolute(cell, pos, postype))
+                    images = None
+                    if imgids is not None:
+                        images = np.array(
+                            body[:, imgids], dtype=int)[sorting_key]
+                    # This frame's own cell, so an atom that left a
+                    # cell of a run under pressure is put back by the
+                    # cell it left.
+                    positions.append(
+                        pos_2_absolute(cell, pos, postype, images))
                 timesteps.append(timestep_)
                 cells.append(cell)
                 if ragged:
@@ -789,7 +843,7 @@ def read_lammps_dump(filename, elements=None,
                        if thermo_file else None),
             conversions=dict(l_conv=l_conv, v_conv=v_conv, f_conv=f_conv,
                              e_conv=e_conv, s_conv=s_conv),
-            dtype=dtype,
+            dtype=dtype, positions_wrapped=positions_wrapped,
             outfile=outfile, save_extxyz=save_extxyz, quiet=quiet)
     if not quiet:
         print(f'Creating Trajectory of length {len(timesteps)}')
@@ -802,6 +856,8 @@ def read_lammps_dump(filename, elements=None,
         traj = Trajectory(types=symbols, cells=cells)
     if has_pos:
         traj.set_positions(positions)
+    if positions_wrapped:
+        traj.set_positions_wrapped(True)
     if has_vel:
         traj.set_velocities(velocities)
     if has_frc:
