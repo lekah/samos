@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 
 import numpy as np
+from warnings import warn
+
 from samos.structurelist import StructureList, attach_arrays
 
 
@@ -549,59 +551,89 @@ class Trajectory(StructureList):
         self.set_velocities(vel)
         return vel.copy()
 
+    def _rigid_body_rotation(self, pos, vel, masses):
+        """
+        The rotation of the system as a whole, about its centre of
+        mass.
+
+        :returns: ``(r, angmom, omega)``, *r* the positions referred to
+            the centre of mass, *angmom* the angular momentum and
+            *omega* the angular velocity, one of each per step.
+        """
+        com = np.einsum('i,sic->sc', masses, pos) / masses.sum()
+        r = pos - com[:, np.newaxis, :]
+        r2 = np.einsum('sia,sia->si', r, r)
+        inertia = (np.einsum('si,ab->sab', masses * r2, np.eye(3))
+                   - np.einsum('i,sia,sib->sab', masses, r, r))
+        angmom = np.einsum('i,sia->sa', masses, np.cross(r, vel))
+        # The inertia tensor of a linear molecule is singular about
+        # its own axis, which carries no angular momentum either.
+        omega = np.einsum('sab,sb->sa', np.linalg.pinv(inertia), angmom)
+        return r, angmom, omega
+
     def get_velocities(self, remove_angular_momentum=False):
         """
         Return the velocity array (nstep, nat, 3) in Angstrom/fs.
 
         :param bool remove_angular_momentum:
             If True, subtract the rigid-body rotational velocity
-            ``omega(t) x r_i(t)`` from each atom at each timestep
-            before returning, without modifying the stored array.
+            ``omega(t) x r_i(t)`` from each atom at each timestep,
+            about the centre of mass, without modifying the stored
+            array.  Positions and masses are needed for this.
 
-            The correction requires positions and masses and must be
-            applied after any centre-of-mass translation has been
-            removed (e.g. via :meth:`recenter`), because the inertia
-            tensor and angular momentum are both defined relative to
-            the centre of mass.  If COM recentering has not been
-            applied the result is still correct but omega will include
-            a spurious contribution from the translational offset.
+            Only an isolated molecule or cluster rotates as a whole.
+            A periodic cell holds its orientation fixed, so there is
+            nothing to remove there and the result depends on which
+            periodic image each position sits in; a warning says so.
 
-            An in-place variant was not chosen here because angular
-            momentum removal is only meaningful for velocity-based
-            analysis (VAF, VDOS).  Modifying the stored array would
-            silently corrupt any subsequent position-based analysis
-            (MSD) that re-derives velocities from positions, and would
-            prevent the user from toggling the correction without
-            reloading the trajectory.
+            :meth:`get_rigid_body_motion` reports how much of the
+            kinetic energy this takes away.
         """
         vel = self.get_array(self._VELOCITIES_KEY)
         if not remove_angular_momentum:
             return vel
         self.require_unwrapped_positions('Removing the angular momentum')
+        if self.get_frame_pbc(0).any():
+            warn('The cell is periodic, and a periodic cell holds its '
+                 'orientation fixed, so the system as a whole has no '
+                 'rotation to remove: what is subtracted depends on '
+                 'which periodic image each position sits in. Remove '
+                 'the angular momentum of an isolated molecule or '
+                 'cluster only.')
+        r, _, omega = self._rigid_body_rotation(
+            self.get_positions(), vel, self.atoms.get_masses())
+        return vel - np.cross(omega[:, np.newaxis, :], r)
 
-        pos = self.get_positions()        # (nstep, nat, 3)
-        masses = self.atoms.get_masses()  # (nat,)
-        vel = vel.copy()                  # do not modify the stored array
+    def get_rigid_body_motion(self):
+        """
+        Report how much of the kinetic energy sits in the motion of
+        the system as a whole, summed over the trajectory.
 
-        # Inertia tensor per step: shape (nstep, 3, 3).
-        # I[s,a,b] = sum_i m_i * (|r_i|^2 * delta_ab - r_i[a] * r_i[b])
-        # Written as the outer-product form to avoid explicit delta_ab:
-        #   I = sum_i m_i * (|r_i|^2 * eye(3) - outer(r_i, r_i))
-        r2 = np.einsum('sia,sia->si', pos, pos)       # (nstep, nat)
-        I = (np.einsum('si,ab->sab', masses * r2, np.eye(3))  # noqa: E741
-             - np.einsum('i,sia,sib->sab', masses, pos, pos))
+        The translation and the rotation of the whole system are three
+        degrees of freedom each out of 3*nat, so a thermal sample
+        holds 1/nat of the kinetic energy in each.  Much more than
+        that is a drift or a spin left over from how the run was
+        started, and it lands at the bottom of a vibrational spectrum
+        and on top of an MSD.
 
-        # Angular momentum per step: L = sum_i m_i * (r_i x v_i)
-        L = np.einsum('i,sia->sa', masses,
-                      np.cross(pos, vel))             # (nstep, 3)
-
-        # Solve I @ omega = L for omega at each step.
-        omega = np.linalg.solve(I, L[..., None])[..., 0]  # (nstep, 3)
-
-        # Subtract rigid-body rotational contribution v_rot = omega x r_i.
-        vel -= np.cross(omega[:, np.newaxis, :], pos)  # broadcast over nat
-
-        return vel
+        :returns: ``(translation, rotation)``, each a fraction of the
+            kinetic energy.  *rotation* is None where it is not
+            defined or cannot be had: a periodic cell, no positions,
+            or positions wrapped into the cell.
+        """
+        vel = self.get_array(self._VELOCITIES_KEY)
+        masses = self.atoms.get_masses()
+        ekin = np.einsum('i,sia,sia->', masses, vel, vel)
+        com_vel = np.einsum('i,sia->sa', masses, vel) / masses.sum()
+        translation = (masses.sum()
+                       * np.einsum('sa,sa->', com_vel, com_vel) / ekin)
+        rotation = None
+        if (self.has_positions and not self.positions_wrapped
+                and not self.get_frame_pbc(0).any()):
+            _, angmom, omega = self._rigid_body_rotation(
+                self.get_positions(), vel, masses)
+            rotation = np.einsum('sa,sa->', angmom, omega) / ekin
+        return translation, rotation
 
     def set_forces(self, array, check_existing=False):
         """

@@ -648,17 +648,15 @@ class TestRemoveAngularMomentum(unittest.TestCase):
 
     def _spinning(self, nstep=5, seed=11):
         """
-        A body turning about the origin, and the velocity it was given.
-
-        The inertia tensor and the angular momentum are both built
-        about the origin, so the removal is exact only while the centre
-        of mass sits there.
+        A body turning about its centre of mass, and the velocity it
+        was given.
         """
         import numpy as np
         from ase import Atoms
         from samos.trajectory import Trajectory
         rng = np.random.default_rng(seed)
-        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0, pbc=True)
+        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0,
+                      pbc=False)
         pos = rng.normal(scale=2.0, size=(5, 3))
         masses = atoms.get_masses()
         pos -= np.einsum('i,ic->c', masses, pos) / masses.sum()
@@ -682,7 +680,8 @@ class TestRemoveAngularMomentum(unittest.TestCase):
         from ase import Atoms
         from samos.trajectory import Trajectory
         rng = np.random.default_rng(13)
-        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0, pbc=True)
+        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0,
+                      pbc=False)
         pos = rng.normal(scale=2.0, size=(5, 3))
         masses = atoms.get_masses()
         pos -= np.einsum('i,ic->c', masses, pos) / masses.sum()
@@ -702,6 +701,152 @@ class TestRemoveAngularMomentum(unittest.TestCase):
         traj.get_velocities(remove_angular_momentum=True)
         np.testing.assert_array_equal(
             traj.get_velocities(), np.repeat(velocities[None], 5, axis=0))
+
+    def test_a_uniform_translation_is_left_alone(self):
+        """
+        A translating body carries no angular momentum about its own
+        centre of mass, however far that centre sits from the origin.
+        """
+        import numpy as np
+        traj = _body(50.0 + _cloud(5, seed=5),
+                     np.tile([0.01, -0.004, 0.002], (5, 1)))
+        np.testing.assert_allclose(
+            traj.get_velocities(remove_angular_momentum=True),
+            traj.get_velocities(), rtol=0, atol=1e-12)
+
+    def test_a_spin_about_a_displaced_centre_is_removed(self):
+        import numpy as np
+        pos = 50.0 + _cloud(5, seed=7)
+        com = _com(pos)
+        traj = _body(pos, np.cross([0.03, -0.02, 0.05], pos - com))
+        np.testing.assert_allclose(
+            traj.get_velocities(remove_angular_momentum=True),
+            0.0, rtol=0, atol=1e-12)
+
+    def test_a_translating_diatomic_is_left_alone(self):
+        """
+        A linear molecule has no moment of inertia about its own axis,
+        so the inertia tensor about its centre of mass is singular.
+        """
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        atoms = Atoms('HF', cell=np.eye(3) * 20.0, pbc=False)
+        pos = np.array([[10.0, 10.0, 10.0], [10.5, 10.6, 10.4]])
+        atoms.set_positions(pos)
+        vel = np.tile([0.01, 0.0, 0.0], (2, 1))
+        traj = Trajectory(atoms=atoms,
+                          positions=np.repeat(pos[None], 3, axis=0),
+                          velocities=np.repeat(vel[None], 3, axis=0))
+        np.testing.assert_allclose(
+            traj.get_velocities(remove_angular_momentum=True),
+            np.repeat(vel[None], 3, axis=0), rtol=0, atol=1e-12)
+
+    def test_a_periodic_cell_warns(self):
+        import numpy as np
+        pos = _cloud(5, seed=7)
+        traj = _body(pos, np.cross([0.03, -0.02, 0.05], pos), pbc=True)
+        with self.assertWarns(UserWarning) as caught:
+            traj.get_velocities(remove_angular_momentum=True)
+        self.assertIn('periodic', str(caught.warning))
+
+
+def _cloud(nat, seed, scale=2.0):
+    """A cloud of *nat* positions with its centre of mass at the origin."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    pos = rng.normal(scale=scale, size=(nat, 3))
+    return pos - _com(pos)
+
+
+def _com(pos, symbols='H2O3'):
+    import numpy as np
+    from ase import Atoms
+    masses = Atoms(symbols).get_masses()
+    return np.einsum('i,ic->c', masses, pos) / masses.sum()
+
+
+def _body(pos, vel, nstep=3, pbc=False, symbols='H2O3'):
+    """A trajectory repeating one set of positions and velocities."""
+    import numpy as np
+    from ase import Atoms
+    from samos.trajectory import Trajectory
+    atoms = Atoms(symbols, cell=np.eye(3) * 200.0, pbc=pbc)
+    atoms.set_positions(pos)
+    return Trajectory(atoms=atoms,
+                      positions=np.repeat(pos[None], nstep, axis=0),
+                      velocities=np.repeat(vel[None], nstep, axis=0))
+
+
+class TestRigidBodyMotion(unittest.TestCase):
+    """
+    get_rigid_body_motion, which says how much of the kinetic energy
+    sits in the motion of the system as a whole.
+    """
+
+    def test_a_drifting_system_is_all_translation(self):
+        import numpy as np
+        traj = _body(_cloud(5, seed=9),
+                     np.tile([0.01, -0.004, 0.002], (5, 1)))
+        translation, rotation = traj.get_rigid_body_motion()
+        self.assertAlmostEqual(translation, 1.0, places=12)
+        self.assertAlmostEqual(rotation, 0.0, places=12)
+
+    def test_a_spinning_system_is_all_rotation(self):
+        import numpy as np
+        pos = _cloud(5, seed=9)
+        traj = _body(pos, np.cross([0.03, -0.02, 0.05], pos))
+        translation, rotation = traj.get_rigid_body_motion()
+        self.assertAlmostEqual(translation, 0.0, places=12)
+        self.assertAlmostEqual(rotation, 1.0, places=12)
+
+    def test_a_periodic_cell_reports_no_rotation(self):
+        import numpy as np
+        traj = _body(_cloud(5, seed=9),
+                     np.tile([0.01, -0.004, 0.002], (5, 1)), pbc=True)
+        translation, rotation = traj.get_rigid_body_motion()
+        self.assertAlmostEqual(translation, 1.0, places=12)
+        self.assertIsNone(rotation)
+
+    def test_wrapped_positions_report_no_rotation(self):
+        import numpy as np
+        traj = _body(_cloud(5, seed=9),
+                     np.tile([0.01, -0.004, 0.002], (5, 1)))
+        traj.set_positions_wrapped(True)
+        self.assertIsNone(traj.get_rigid_body_motion()[1])
+
+    def test_a_thermal_system_sits_near_the_equipartition_share(self):
+        """
+        The translation and the rotation of the system as a whole are
+        3 degrees of freedom each out of 3*nat, so a thermal sample
+        puts 1/nat of the kinetic energy in each.
+        """
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        nat, nstep = 60, 300
+        rng = np.random.default_rng(21)
+        atoms = Atoms('H{}'.format(nat), cell=np.eye(3) * 50.0,
+                      pbc=False)
+        pos = rng.normal(scale=3.0, size=(nat, 3))
+        atoms.set_positions(pos)
+        traj = Trajectory(
+            atoms=atoms,
+            positions=np.repeat(pos[None], nstep, axis=0),
+            velocities=rng.normal(scale=0.01, size=(nstep, nat, 3)))
+        translation, rotation = traj.get_rigid_body_motion()
+        for share in (translation, rotation):
+            self.assertGreater(share, 0.3 / nat)
+            self.assertLess(share, 3.0 / nat)
+
+    def test_the_stored_arrays_are_untouched(self):
+        import numpy as np
+        pos = _cloud(5, seed=9)
+        vel = np.tile([0.01, -0.004, 0.002], (5, 1))
+        traj = _body(pos, vel)
+        traj.get_rigid_body_motion()
+        np.testing.assert_array_equal(traj.get_positions()[0], pos)
+        np.testing.assert_array_equal(traj.get_velocities()[0], vel)
 
 
 class TestWrappedPositions(unittest.TestCase):
@@ -749,9 +894,13 @@ class TestWrappedPositions(unittest.TestCase):
         self.assertEqual(traj.get_positions().shape, (10, 4, 3))
 
     def test_an_unmarked_trajectory_is_left_alone(self):
+        import warnings
         traj = self._trajectory(wrapped=False)
         self.assertFalse(traj.positions_wrapped)
         traj.recenter()
-        traj.get_velocities(remove_angular_momentum=True)
+        # The fixture is periodic, which the removal warns about.
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            traj.get_velocities(remove_angular_momentum=True)
 if __name__ == '__main__':
     unittest.main()

@@ -753,9 +753,11 @@ class TestExtxyzVelocities(CLITestCase):
                         'frequency_THz,vdos_Li,vdos_O')
 
     def test_vdos_runs_with_the_angular_momentum_removed(self):
-        cli.main_vdos([self.vel_path, '--timestep', '2', '-q',
-                       '--remove-angular-momentum',
-                       '--write', self.out('vdos.csv')])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            cli.main_vdos([self.vel_path, '--timestep', '2', '-q',
+                           '--remove-angular-momentum',
+                           '--write', self.out('vdos.csv')])
         self.assert_csv(self.out('vdos.csv'),
                         'frequency_THz,vdos_Li,vdos_O')
 
@@ -765,6 +767,57 @@ class TestExtxyzVelocities(CLITestCase):
                       '--write', self.out('vaf.csv')])
         self.assert_csv(self.out('vaf.csv'),
                         't_fs,vaf_Li_A2fs-2,vaf_O_A2fs-2')
+
+
+class TestRigidBodyMotion(CLITestCase):
+    """
+    Every command that takes a real trajectory reports how much of the
+    kinetic energy sits in the motion of the system as a whole.
+    """
+
+    def _run(self, drift=0.0, extra=()):
+        """
+        Run the VDOS on a 32-atom fixture and return what it printed.
+
+        Thirty-two atoms because the threshold is ten times the 1/nat
+        equipartition share, which no system of under ten atoms can
+        reach.
+        """
+        path = self.out('rigid.extxyz')
+        rng = np.random.default_rng(4)
+        images = []
+        for _ in range(60):
+            atoms = Atoms('Li16O16', cell=np.eye(3) * 10.0, pbc=True)
+            atoms.set_positions(rng.random((32, 3)) * 10.0)
+            atoms.set_array('velocities',
+                            rng.normal(scale=0.01, size=(32, 3)) + drift)
+            images.append(atoms)
+        ase_write(path, images, format='extxyz')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            cli.main_vdos([path, '--timestep', '2',
+                           '--write', self.out('vdos.csv')] + list(extra))
+        return out.getvalue()
+
+    def test_the_shares_are_reported(self):
+        printed = self._run()
+        self.assertIn('rigid translation modes', printed)
+        self.assertIn('equipartition', printed)
+
+    def test_a_periodic_cell_says_nothing_about_rotation(self):
+        self.assertNotIn('rotation', self._run())
+
+    def test_a_quiet_run_says_nothing(self):
+        self.assertEqual('', self._run(drift=0.5, extra=('-q',)))
+
+    def test_a_drifting_centre_of_mass_warns(self):
+        printed = self._run(drift=0.5)
+        self.assertIn('--recenter', printed)
+
+    def test_recentering_takes_the_drift_away(self):
+        printed = self._run(drift=0.5, extra=('--recenter',))
+        self.assertNotIn('--recenter to', printed)
 
 
 if __name__ == '__main__':

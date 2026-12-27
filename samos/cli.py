@@ -990,7 +990,10 @@ def _add_angular_momentum(p):
     p.add_argument(
         '-a', '--remove-angular-momentum', action='store_true',
         dest='remove_angular_momentum',
-        help='Remove rigid-body rotational contribution from velocities.')
+        help='Remove the rotation of the whole system from the '
+             'velocities. For an isolated molecule or cluster: a '
+             'periodic cell holds its orientation fixed and has no '
+             'such rotation.')
 
 
 def _parser_msd():
@@ -1187,7 +1190,39 @@ def _prepare(args):
     if args.compute_velocities:
         traj.calculate_velocities_from_positions()
 
+    _report_rigid_body_motion(traj, args)
+
     return traj
+
+
+def _report_rigid_body_motion(traj, args):
+    """
+    Say how much of the kinetic energy sits in the rigid translation
+    and rotation modes, and warn when either holds more than twice
+    what equipartition gives it.  Nothing is said under ``--quiet``.
+
+    :param traj: The :class:`~samos.trajectory.Trajectory` the
+        analysis will see, after any recentering.
+    :param args: The parsed :class:`argparse.Namespace`.
+    """
+    if args.quiet or 'velocities' not in traj.get_arraynames():
+        return
+    translation, rotation = traj.get_rigid_body_motion()
+    thermal = 1.0 / traj.nat
+    for motion, share, flag, handled in (
+            ('translation', translation, '--recenter', args.recenter),
+            ('rotation', rotation, '--remove-angular-momentum',
+             getattr(args, 'remove_angular_momentum', False))):
+        if share is None:
+            continue
+        print('Rigid-body {}: {:.2%} of the kinetic energy are in the '
+              'rigid {} modes (expected {:.2%} at equipartition).'.format(
+                  motion, share, motion, thermal))
+        if not handled and share > 2 * thermal:
+            print('Warning: {:.2%} of the kinetic energy is in the '
+                  'rigid {} modes, more than twice the {:.2%} expected. '
+                  'Pass {} to take it out.'.format(
+                      share, motion, thermal, flag))
 
 
 def _output_kwargs(args):
