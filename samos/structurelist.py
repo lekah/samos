@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from ase import Atoms
+from ase.units import fs
 import numpy as np
 from samos.utils.attributed_array import AttributedArray
 
@@ -15,6 +16,7 @@ _CALCULATOR_KEYS = {'forces': 'forces',
 # never did, and reading it back out of an extxyz file written without
 # the other two has not been asked for.
 _NEED_CALCULATOR_KEYS = ('forces', 'potential_energy')
+_VELOCITIES = 'velocities'
 
 
 def attach_arrays(atoms, arrays, ignore_calculated=False):
@@ -27,6 +29,10 @@ def attach_arrays(atoms, arrays, ignore_calculated=False):
     own, a single number becomes an info entry, and forces, energy and
     stress become a calculator.  What an extxyz file's ``Properties``
     line says is decided here and nowhere else.
+
+    Velocities are converted on the way out: these containers keep
+    them in Angstrom/fs, while ASE derives them from momenta, in
+    Angstrom per ASE time unit.
 
     :param atoms: The frame as an :class:`ase.Atoms`, already holding
         its symbols, positions, cell and boundary conditions.
@@ -50,6 +56,9 @@ def attach_arrays(atoms, arrays, ignore_calculated=False):
             shape = np.shape(value)
             if len(shape) > 0:
                 if shape[0] == len(atoms):
+                    if name == _VELOCITIES:
+                        # To Angstrom per ASE time unit.
+                        value = value / fs
                     try:
                         if hasattr(atoms, 'set_{}'.format(name)):
                             getattr(atoms, 'set_{}'.format(name))(value)

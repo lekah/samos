@@ -253,8 +253,10 @@ class TestStructureListExtraArrays(unittest.TestCase):
                 self.velocities[index])
 
     def test_a_frame_carries_its_arrays_onto_the_atoms(self):
+        from ase.units import fs
         atoms = self.sl.get_frame_atoms(1)
-        np.testing.assert_allclose(atoms.get_velocities(),
+        # ASE velocities are Angstrom per ASE time unit.
+        np.testing.assert_allclose(atoms.get_velocities() * fs,
                                    self.velocities[1])
         self.assertEqual(list(atoms.arrays['id']), list(range(1, 10)))
         self.assertAlmostEqual(atoms.info['v_maxgam'], 1.1)

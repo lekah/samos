@@ -26,15 +26,11 @@ class TestTrajectory(unittest.TestCase):
 
         atoms_step_3 = t.get_step_atoms(3)
 
+        from ase.units import fs
         self.assertTrue(np.array_equal(atoms_step_3.get_positions(), pos[3]))
-        # if not np.array_equal(atoms_step_3.get_velocities(), vel[3]):
-        #     print(atoms_step_3.get_velocities())
-        #     print(vel[3])
-        self.assertTrue(((atoms_step_3.get_velocities() - vel[3])**2
-                         ).sum() < 1e-6)
-        # this doesn't work well for some reason:
-        # self.assertTrue(np.array_equal(
-        #   atoms_step_3.get_velocities(), vel[3]))
+        # ASE velocities are Angstrom per ASE time unit.
+        np.testing.assert_allclose(atoms_step_3.get_velocities() * fs,
+                                   vel[3])
 
     def test_store_and_reload(self):
         import numpy as np
@@ -553,6 +549,159 @@ class TestWithoutPositions(unittest.TestCase):
         self.assertEqual(loaded.nstep, 6)
         np.testing.assert_array_equal(loaded.get_velocities(),
                                       t.get_velocities())
+
+
+class TestFromAtomsVelocities(unittest.TestCase):
+    """
+    What from_atoms makes of the velocities a frame carries.
+
+    ASE has no name mapping for an extxyz velocities column, so the
+    column arrives as a plain array while get_velocities reads momenta
+    and returns zeros.
+    """
+
+    def _frames(self, nstep=4, seed=7):
+        import numpy as np
+        from ase import Atoms
+        rng = np.random.default_rng(seed)
+        frames = []
+        for _ in range(nstep):
+            atoms = Atoms('H2O3', cell=np.eye(3) * 8.0, pbc=True)
+            atoms.set_positions(rng.random((5, 3)) * 8.0)
+            frames.append(atoms)
+        velocities = rng.normal(scale=0.01, size=(nstep, 5, 3))
+        return frames, velocities
+
+    def test_an_extxyz_velocities_column_is_read(self):
+        import os
+        import tempfile
+        import numpy as np
+        from ase.io import read, write
+        from samos.trajectory import Trajectory
+        frames, velocities = self._frames()
+        for atoms, vel in zip(frames, velocities):
+            atoms.set_array('velocities', vel)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'vel.extxyz')
+            write(path, frames, format='extxyz')
+            with open(path) as handle:
+                self.assertIn('velocities:R:3', handle.read())
+            back = read(path, format='extxyz', index=':')
+        traj = Trajectory.from_atoms(back)
+        np.testing.assert_allclose(traj.get_velocities(), velocities,
+                                   rtol=0, atol=1e-7)
+
+    def test_a_zero_velocity_column_is_not_stored(self):
+        import numpy as np
+        from samos.trajectory import Trajectory
+        frames, _ = self._frames()
+        for atoms in frames:
+            atoms.set_array('velocities', np.zeros((5, 3)))
+        traj = Trajectory.from_atoms(frames)
+        self.assertNotIn('velocities', traj.get_arraynames())
+
+    def test_an_extxyz_samos_wrote_reads_back_unchanged(self):
+        """
+        The write side hands ASE a velocity in ASE time units, so the
+        two directions have to agree on the factor.
+        """
+        import os
+        import tempfile
+        import numpy as np
+        from ase import Atoms
+        from ase.io import read, write
+        from samos.trajectory import Trajectory
+        rng = np.random.default_rng(17)
+        velocities = rng.normal(scale=0.01, size=(4, 5, 3))
+        traj = Trajectory(
+            atoms=Atoms('H2O3', cell=np.eye(3) * 8.0, pbc=True),
+            positions=rng.random((4, 5, 3)) * 8.0,
+            velocities=velocities)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'out.extxyz')
+            write(path, traj.get_ase_trajectory(), format='extxyz')
+            with open(path) as handle:
+                self.assertIn('momenta:R:3', handle.read())
+            back = Trajectory.from_atoms(read(path, format='extxyz',
+                                              index=':'))
+        np.testing.assert_allclose(back.get_velocities(), velocities,
+                                   rtol=0, atol=1e-7)
+
+    def test_momenta_are_converted_from_ase_time_units(self):
+        import numpy as np
+        from ase.units import fs
+        from samos.trajectory import Trajectory
+        frames, velocities = self._frames()
+        for atoms, vel in zip(frames, velocities):
+            atoms.set_momenta(atoms.get_masses()[:, None] * vel / fs)
+        traj = Trajectory.from_atoms(frames)
+        np.testing.assert_allclose(traj.get_velocities(), velocities,
+                                   rtol=1e-10, atol=0)
+
+
+class TestRemoveAngularMomentum(unittest.TestCase):
+    """
+    get_velocities(remove_angular_momentum=True), which went untested
+    until NumPy 2 stopped reading a stacked right-hand side as a stack
+    of vectors and broke the solve it rests on.
+    """
+
+    def _spinning(self, nstep=5, seed=11):
+        """
+        A body turning about the origin, and the velocity it was given.
+
+        The inertia tensor and the angular momentum are both built
+        about the origin, so the removal is exact only while the centre
+        of mass sits there.
+        """
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        rng = np.random.default_rng(seed)
+        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0, pbc=True)
+        pos = rng.normal(scale=2.0, size=(5, 3))
+        masses = atoms.get_masses()
+        pos -= np.einsum('i,ic->c', masses, pos) / masses.sum()
+        atoms.set_positions(pos)
+        velocities = np.cross(np.array([0.03, -0.02, 0.05]), pos)
+        traj = Trajectory(
+            atoms=atoms,
+            positions=np.repeat(pos[None], nstep, axis=0),
+            velocities=np.repeat(velocities[None], nstep, axis=0))
+        return traj, velocities
+
+    def test_a_rigid_rotation_is_removed(self):
+        import numpy as np
+        traj, _ = self._spinning()
+        corrected = traj.get_velocities(remove_angular_momentum=True)
+        self.assertEqual(corrected.shape, (5, 5, 3))
+        np.testing.assert_allclose(corrected, 0.0, rtol=0, atol=1e-12)
+
+    def test_motion_without_angular_momentum_is_left_alone(self):
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        rng = np.random.default_rng(13)
+        atoms = Atoms('H2O3', cell=np.eye(3) * 20.0, pbc=True)
+        pos = rng.normal(scale=2.0, size=(5, 3))
+        masses = atoms.get_masses()
+        pos -= np.einsum('i,ic->c', masses, pos) / masses.sum()
+        atoms.set_positions(pos)
+        # A radial field carries no angular momentum.
+        traj = Trajectory(atoms=atoms,
+                          positions=np.repeat(pos[None], 4, axis=0),
+                          velocities=np.repeat((0.01 * pos)[None], 4,
+                                               axis=0))
+        np.testing.assert_allclose(
+            traj.get_velocities(remove_angular_momentum=True),
+            traj.get_velocities(), rtol=0, atol=1e-12)
+
+    def test_the_stored_array_is_untouched(self):
+        import numpy as np
+        traj, velocities = self._spinning()
+        traj.get_velocities(remove_angular_momentum=True)
+        np.testing.assert_array_equal(
+            traj.get_velocities(), np.repeat(velocities[None], 5, axis=0))
 
 
 if __name__ == '__main__':

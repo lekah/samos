@@ -37,7 +37,7 @@ def _silence_argparse():
         yield
 
 
-def _write_extxyz(path, nstep=120, seed=0):
+def _write_extxyz(path, nstep=120, seed=0, velocities=False):
     """
     Write a small diffusive Li4O4 trajectory to *path*.
 
@@ -45,6 +45,9 @@ def _write_extxyz(path, nstep=120, seed=0):
     rather than an in-memory Trajectory.  Positions are a random walk
     so that the MSD is monotonic and the fit windows below are not
     degenerate.
+
+    :param bool velocities: Also write a ``velocities`` column, which
+        ASE hands over as a plain array.
     """
     rng = np.random.default_rng(seed)
     cell = np.eye(3) * 10.0
@@ -55,6 +58,9 @@ def _write_extxyz(path, nstep=120, seed=0):
     for positions in walk:
         atoms = Atoms('Li4O4', cell=cell, pbc=True)
         atoms.set_positions(positions)
+        if velocities:
+            atoms.set_array('velocities',
+                            rng.normal(scale=0.01, size=(8, 3)))
         images.append(atoms)
     ase_write(path, images, format='extxyz')
 
@@ -725,6 +731,40 @@ class TestIgnorePositions(CLITestCase):
             cli.main_vdos([path, '--timestep', '1', '-q', '--recenter',
                            '--lammps-types', 'Li', 'O'])
         self.assertIn('--recenter', str(ctx.exception))
+
+
+
+class TestExtxyzVelocities(CLITestCase):
+    """
+    A file whose Properties line carries a velocities column, which
+    from_atoms used to drop, leaving the VDOS with no velocities at
+    all.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.vel_path = self.out('withvel.extxyz')
+        _write_extxyz(self.vel_path, velocities=True)
+
+    def test_vdos_reads_the_velocities_column(self):
+        cli.main_vdos([self.vel_path, '--timestep', '2', '-q',
+                       '--write', self.out('vdos.csv')])
+        self.assert_csv(self.out('vdos.csv'),
+                        'frequency_THz,vdos_Li,vdos_O')
+
+    def test_vdos_runs_with_the_angular_momentum_removed(self):
+        cli.main_vdos([self.vel_path, '--timestep', '2', '-q',
+                       '--remove-angular-momentum',
+                       '--write', self.out('vdos.csv')])
+        self.assert_csv(self.out('vdos.csv'),
+                        'frequency_THz,vdos_Li,vdos_O')
+
+    def test_vaf_reads_the_velocities_column(self):
+        cli.main_vaf([self.vel_path, '--timestep', '2', '-q',
+                      '--t-unit', 'dt', '-ts', '5', '-te', '20',
+                      '--write', self.out('vaf.csv')])
+        self.assert_csv(self.out('vaf.csv'),
+                        't_fs,vaf_Li_A2fs-2,vaf_O_A2fs-2')
 
 
 if __name__ == '__main__':

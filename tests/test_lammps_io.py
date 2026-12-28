@@ -23,6 +23,7 @@ import unittest
 from contextlib import redirect_stderr
 
 import numpy as np
+from ase.units import fs
 from samos.io.lammps import (
     ChangingAtomsInDump,
     _build_parser as lammps_parser,
@@ -420,8 +421,9 @@ class TestChangingAtoms(unittest.TestCase):
         np.testing.assert_allclose(
             structures.get_frame_array('velocities', 1),
             [[0.1, 0., 0.], [0., 0.1, 0.], [0., 0., 0.1]])
+        # ASE velocities are Angstrom per ASE time unit.
         np.testing.assert_allclose(
-            structures.get_frame_atoms(1).get_velocities(),
+            structures.get_frame_atoms(1).get_velocities() * fs,
             [[0.1, 0., 0.], [0., 0.1, 0.], [0., 0., 0.1]])
 
     def test_the_type_map_must_cover_the_types_in_the_dump(self):
@@ -516,7 +518,7 @@ class TestRaggedExport(unittest.TestCase):
 
     def test_velocities_and_columns_reach_the_file(self):
         frames, path = self._export()
-        np.testing.assert_allclose(frames[3].get_velocities(),
+        np.testing.assert_allclose(frames[3].get_velocities() * fs,
                                    [[0.1, 0.2, 0.3]] * 4)
         np.testing.assert_allclose(frames[3].arrays['v_gam'],
                                    [0.03, 0.04, 0.05, 0.06])

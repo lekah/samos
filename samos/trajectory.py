@@ -144,8 +144,13 @@ class Trajectory(StructureList):
         the repair was written for, never comes through here and sorts
         by atom id instead -- see ``read_lammps_dump``, where the id
         carries the identity that atomic number cannot.
+
+        A ``velocities`` array on a frame is taken as Angstrom/fs,
+        which is what the writers that emit the column mean by it.
+        Momenta are converted from the ASE time unit.
         """
         from ase import Atoms
+        from ase.units import fs
         chem_sym_set = set()
         for atoms in atoms_list:
             if not isinstance(atoms, Atoms):
@@ -163,21 +168,26 @@ class Trajectory(StructureList):
                 'RDF, accept one.')
 
         positions = np.array([atoms.get_positions() for atoms in atoms_list])
-        velocities = np.array([atoms.get_velocities() for atoms in atoms_list])
+        new = cls(atoms=atoms_list[0])
+        new.set_positions(positions)
+        if 'velocities' in atoms_list[0].arrays:
+            velocities = np.array([atoms.arrays['velocities']
+                                   for atoms in atoms_list])
+        else:
+            # ASE velocities are Angstrom per ASE time unit.
+            velocities = fs * np.array([atoms.get_velocities()
+                                        for atoms in atoms_list])
+        if (velocities**2).sum() > 1e-12:
+            new.set_velocities(velocities)
+
         try:
             forces = np.array([atoms.get_forces() for atoms in atoms_list])
         except Exception:
             forces = None
-        cells = np.array([atoms.cell for atoms in atoms_list])
-        new = cls(atoms=atoms_list[0])
-        new.set_positions(positions)
-        try:
-            if (velocities**2).sum() > 1e-12:
-                new.set_velocities(velocities)
-        except TypeError:
-            pass  # velocities are returned as None if not existent
         if forces is not None and (forces**2).sum() > 1e-12:
             new.set_forces(forces)
+
+        cells = np.array([atoms.cell for atoms in atoms_list])
         if (cells.std(axis=0).sum()) > 1e-12:
             new.set_cells(cells)
         if timestep_fs is not None:
@@ -578,9 +588,7 @@ class Trajectory(StructureList):
                       np.cross(pos, vel))             # (nstep, 3)
 
         # Solve I @ omega = L for omega at each step.
-        # numpy.linalg.solve accepts batched (nstep, 3, 3) input since
-        # NumPy 1.14, already required by this package.
-        omega = np.linalg.solve(I, L)                 # (nstep, 3)
+        omega = np.linalg.solve(I, L[..., None])[..., 0]  # (nstep, 3)
 
         # Subtract rigid-body rotational contribution v_rot = omega x r_i.
         vel -= np.cross(omega[:, np.newaxis, :], pos)  # broadcast over nat
