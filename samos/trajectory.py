@@ -224,11 +224,21 @@ class Trajectory(StructureList):
 
     def get_timestep(self):
         """
-        Return the MD timestep in femtoseconds.
+        Return the time between frames in femtoseconds.
 
-        :raises KeyError: If the timestep has not been set.
+        :raises ValueError: If it is not set and could not be worked
+            out when the file was read.
         """
-        return self.get_attr(self._TIMESTEP_KEY)
+        try:
+            return self.get_attr(self._TIMESTEP_KEY)
+        except KeyError:
+            raise ValueError(
+                'The time between frames is not set. The file does not '
+                'state it and it could not be worked out from the file '
+                'itself. Pass --timestep with the time between frames '
+                'in femtoseconds, --lammps-input with the LAMMPS input '
+                'script that ran the dump, or --time-file with a file '
+                'holding a time column.') from None
 
     def set_timestep(self, timestep_fs):
         """
@@ -493,6 +503,15 @@ class Trajectory(StructureList):
                        check_existing=check_existing,
                        check_nat=self.nat, check_nstep=True,
                        wanted_shape_len=3, wanted_shape_2=3)
+
+    @property
+    def has_timestep(self):
+        """
+        Whether the time between frames is known.
+
+        :returns: True when a timestep is set.
+        """
+        return self._TIMESTEP_KEY in self._attrs
 
     @property
     def has_positions(self):

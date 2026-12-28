@@ -98,3 +98,17 @@ UNIT_SYSTEMS = {
         's_conv': 6.2415e-6,      # ag/(nm*ns^2) = 1e6 Pa -> eV/A^3
     },
 }
+
+#: Femtoseconds per time unit of each system, for a time read from a
+#: file written in it.  Kept apart from UNIT_SYSTEMS because that one
+#: is passed to apply_unit_conversion, which scales arrays and must
+#: leave the timestep alone.
+FS_PER_TIME_UNIT = {
+    'real': 1.0,            # fs
+    'metal': 1e3,           # ps
+    'si': 1e15,             # s
+    'cgs': 1e15,            # s
+    'electron': 0.0241888,  # atu
+    'micro': 1e9,           # us
+    'nano': 1e6,            # ns
+}

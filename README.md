@@ -89,6 +89,7 @@ Time values are plain floats; the unit is set with `--t-unit`
 | `--lammps-types SYM ...` | Read as LAMMPS dump; map integer types to symbols in order |
 | `--lammps-elements SYM...\|FORMULA` | Read as LAMMPS dump; assign symbols per atom or via formula |
 | `--units SYSTEM` | Convert arrays from a named unit system to samos internal units |
+| `--lammps-input FILE` | LAMMPS input script of the run, read for the unit system and the length of an MD step |
 | `-i/--index SLICE` | Analyse only these frames, e.g. `::10` or `500:1500:2` |
 | `--species SYM ...` | Restrict analysis to these chemical symbols |
 | `--allow-missing-species` | Drop a requested species the file does not contain instead of stopping |
@@ -100,16 +101,19 @@ Time values are plain floats; the unit is set with `--t-unit`
 
 ### Options that need a real trajectory
 
-These five are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`,
-but **not** by `samos-rdf` or `samos-adf`.  A timestep presumes the
-frames are a time series, and recentering and deriving velocities both
-presume that atom *i* is the same atom in every frame.  The RDF and the
-ADF work one frame at a time and need none of that, so they do not
-offer them.
+These are accepted by `samos-msd`, `samos-vaf` and `samos-vdos`, but
+**not** by `samos-rdf` or `samos-adf`.  A time between frames presumes
+the frames are a time series, and recentering and deriving velocities
+both presume that atom *i* is the same atom in every frame.  The RDF
+and the ADF work one frame at a time and need none of that, so they do
+not offer them.
 
 | Flag | Description |
 |------|-------------|
-| `--timestep FS` | Override the trajectory timestep (fs) |
+| `--timestep FS` | Time between frames (fs); overrides the file, `--lammps-input` and `--time-file` |
+| `--time-file FILE` | A file beside the trajectory holding a time column, e.g. a `fix ave/time` table or an i-PI output file |
+| `--time-column NAME` | Its time column, by name or 1-based number, where the file does not name its columns |
+| `--step-column NAME` | Its step column, which the frames of a dump are matched by |
 | `--recenter` | Subtract centre-of-mass motion before analysis |
 | `--compute-velocities` | Derive velocities from positions (Verlet formula) |
 | `--precision {auto,fp32,fp64}` | Precision to read and compute at (default `auto`) |
@@ -118,6 +122,35 @@ offer them.
 `-n/--nblocks N` splits the trajectory into N blocks and is accepted by
 `samos-msd`, `samos-vaf` and `samos-vdos`.  It is not accepted by
 `samos-rdf` and `samos-adf`, which do not block-average.
+
+### Where the time between frames comes from
+
+A dump says how many MD steps lie between frames but never how long a
+step was, and extxyz has no convention for either.  Without
+`--timestep`, samos takes what it can from the file and from what is
+pointed at beside it:
+
+| Source | What it supplies |
+|--------|------------------|
+| `ITEM: TIME` and `ITEM: UNITS` in the dump, from `dump_modify time yes` and `units yes` | the elapsed time of every frame, and the unit it is in |
+| `--lammps-input` | `units` and `timestep`, so femtoseconds per MD step |
+| `--time-file` | a time column, matched to the frames by step number |
+| `time=` on an extxyz comment line | the time of every frame, read as femtoseconds |
+
+Whichever applies is printed with its source, and `-q` silences that.
+Where two sources disagree neither is used and the run stops, so pass
+`--timestep` to settle it.  An input script that could have redefined
+what was read, by a `jump` or a second `timestep` command, is not used
+at all and says why.
+
+```bash
+# the script that ran it names the unit system and the MD step
+samos-vdos traj.lammpstrj --lammps --lammps-input in.lmp --units metal
+
+# or a table written alongside it, by column name
+samos-vdos traj.lammpstrj --lammps --units metal \
+    --time-file thermo.dat --time-column v_time
+```
 
 ### Files whose frames hold different atoms
 

@@ -26,6 +26,16 @@ _FS_PER_UNIT = {
 # All valid unit strings, including the special 'dt' pseudo-unit.
 VALID_UNITS = sorted(_FS_PER_UNIT) + ['dt']
 
+#: Femtoseconds per unit for the unit names a file writes out in full,
+#: as i-PI does in 'time{picosecond}'.  Extend here for a new one.
+FS_PER_NAMED_UNIT = {
+    'femtosecond': 1.0,
+    'picosecond': 1e3,
+    'nanosecond': 1e6,
+    'second': 1e15,
+    'atomic_unit': 0.0241888,
+}
+
 
 def parse_time(value, unit, timestep_fs):
     """

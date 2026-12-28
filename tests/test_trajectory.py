@@ -902,5 +902,58 @@ class TestWrappedPositions(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             traj.get_velocities(remove_angular_momentum=True)
+class TestTemporaryDirectories(unittest.TestCase):
+    """
+    One staging directory per call was left behind by every save, at
+    the full uncompressed size of the arrays.
+    """
+
+    def _trajectory(self):
+        import numpy as np
+        from ase import Atoms
+        from samos.trajectory import Trajectory
+        traj = Trajectory()
+        traj.set_atoms(Atoms('H4'))
+        traj.set_positions(np.zeros((5, 4, 3)))
+        traj.set_velocities(np.ones((5, 4, 3)))
+        return traj
+
+    def _run_under_an_empty_tempdir(self, call):
+        """
+        Call *call* with ``tempfile.tempdir`` pointing at a directory
+        of its own and return what is in there afterwards.
+        """
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as own:
+            previous = tempfile.tempdir
+            tempfile.tempdir = own
+            try:
+                call(os.path.join(own, 'traj.tar.gz'))
+                return os.listdir(own)
+            finally:
+                tempfile.tempdir = previous
+
+    def test_save_leaves_nothing_behind(self):
+        traj = self._trajectory()
+        left = self._run_under_an_empty_tempdir(traj.save)
+        self.assertEqual(left, ['traj.tar.gz'])
+
+    def test_load_file_leaves_nothing_behind(self):
+        import numpy as np
+        from samos.trajectory import Trajectory
+        traj = self._trajectory()
+        read = []
+
+        def save_and_load(path):
+            traj.save(path)
+            read.append(Trajectory.load_file(path))
+
+        left = self._run_under_an_empty_tempdir(save_and_load)
+        self.assertEqual(left, ['traj.tar.gz'])
+        self.assertTrue(np.array_equal(traj.get_positions(),
+                                       read[0].get_positions()))
+
+
 if __name__ == '__main__':
     unittest.main()

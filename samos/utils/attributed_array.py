@@ -2,7 +2,6 @@
 
 from json import dumps
 import numpy as np
-import shutil
 
 
 class AttributedArray:
@@ -180,14 +179,14 @@ class AttributedArray:
         import tempfile
         from inspect import getmembers, ismethod
 
-        temp_folder = tempfile.mkdtemp()
-        for funcname, func in getmembers(self, predicate=ismethod):
-            if funcname.startswith('_save_'):
-                func(temp_folder)
+        with tempfile.TemporaryDirectory() as temp_folder:
+            for funcname, func in getmembers(self, predicate=ismethod):
+                if funcname.startswith('_save_'):
+                    func(temp_folder)
 
-        with tarfile.open(filename, 'w:gz',
-                          format=tarfile.PAX_FORMAT) as tar:
-            tar.add(temp_folder, arcname='')
+            with tarfile.open(filename, 'w:gz',
+                              format=tarfile.PAX_FORMAT) as tar:
+                tar.add(temp_folder, arcname='')
 
     def _save_arrays(self, folder_name):
         from os.path import join
@@ -234,9 +233,7 @@ class AttributedArray:
         import json
         import os
         from os.path import join
-        temp_folder = tempfile.mkdtemp()
-
-        try:
+        with tempfile.TemporaryDirectory() as temp_folder:
             with tarfile.open(filename, 'r:gz',
                               format=tarfile.PAX_FORMAT) as tar:
                 # filter='data' refuses members with absolute paths or
@@ -271,8 +268,4 @@ class AttributedArray:
                 # nothing references temp_folder once it is removed.
                 new.set_array(array_file.removesuffix('.npy'),
                               np.load(join(temp_folder, array_file)))
-        except Exception as e:
-            shutil.rmtree(temp_folder)
-            raise e
-        shutil.rmtree(temp_folder)
         return new

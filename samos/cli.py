@@ -37,6 +37,12 @@ from samos.analysis.dynamics import DynamicsAnalyzer
 from samos.utils.precision import PRECISIONS, parse_precision
 from samos.analysis.rdf import RDF, ADF, pairs_with_other_species
 from samos.utils.units import UNIT_SYSTEMS
+from samos.io.timefile import read_step_time
+from samos.io.timestep import (
+    even_spacing,
+    resolve_timestep_fs,
+    times_from_atoms_info,
+)
 from samos.plotting.plot_dynamics import (
     plot_msd_isotropic,
     plot_power_spectrum,
@@ -194,11 +200,56 @@ def _changing_atoms_policy(changing_atoms, allow_structures):
     return changing_atoms
 
 
+def _timestep_candidates(traj, aselist, trajectory_path, time_file,
+                         time_column, step_column, units):
+    """
+    What says how long a frame of a file that is not a dump lasted.
+
+    A file of this kind carries no step numbers, so the rows of a time
+    file are taken to be its frames, in order.
+
+    :param traj: The trajectory that was read.
+    :param aselist: The frames ASE read, or None for a native file.
+    :returns: Pairs of a source description and a value in fs.
+    :raises ValueError: If a time file is too short for the frames.
+    """
+    candidates = []
+    if traj.has_timestep:
+        candidates.append(('the file itself', traj.get_timestep()))
+    if aselist is not None:
+        times = times_from_atoms_info(aselist)
+        if times is not None:
+            between = even_spacing(times)
+            if between is not None:
+                candidates.append(
+                    ('the time entries of {}, read as femtoseconds'
+                     ''.format(trajectory_path), between))
+    if time_file is not None:
+        _, times_fs = read_step_time(
+            time_file, step_column=step_column, time_column=time_column,
+            units=units)
+        if len(times_fs) < traj.nstep:
+            raise ValueError(
+                '{} holds {} row(s), fewer than the {} frame(s) of {}, '
+                'so its rows are not the frames.'.format(
+                    time_file, len(times_fs), traj.nstep,
+                    trajectory_path))
+        between = even_spacing(times_fs[:traj.nstep])
+        if between is None:
+            raise ValueError(
+                'The first {} time(s) in {} are not evenly spaced, so '
+                'they give no timestep.'.format(traj.nstep, time_file))
+        candidates.append(
+            ('the time column of {}'.format(time_file), between))
+    return candidates
+
+
 def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                     lammps_elements=None, lammps=False, units=None,
                     allow_structures=False, changing_atoms=None,
                     precision='auto', ignore_positions=False,
-                    quiet=False):
+                    lammps_input=None, time_file=None, time_column=None,
+                    step_column=None, quiet=False):
     """
     Load a trajectory from *trajectory_path* and return a
     :class:`~samos.trajectory.Trajectory` instance.
@@ -210,7 +261,20 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         via ASE; all other formats are passed to
         :meth:`~samos.trajectory.Trajectory.load_file`.
     :param float timestep:
-        If given, override the timestep stored in the file (femtoseconds).
+        If given, override the timestep stored in the file
+        (femtoseconds) and skip working one out from the file.
+    :param str lammps_input:
+        LAMMPS input script of the run that wrote the dump, read for
+        the unit system and the length of an MD step.
+    :param str time_file:
+        A file written beside the trajectory holding a time column,
+        such as a ``fix ave/time`` table or an i-PI output file.
+    :param time_column:
+        Name or 1-based number of its time column, where the file does
+        not name one itself.
+    :param step_column:
+        The same for its step column, which is what the frames of a
+        dump are matched by.
     :param list lammps_types:
         Chemical symbols in LAMMPS integer-type order, one entry per
         type (e.g. ``['Li', 'P', 'S']`` maps type 1->Li, 2->P, 3->S).
@@ -271,6 +335,10 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                                     on_changing_atoms=policy,
                                     precision=precision,
                                     ignore_positions=ignore_positions,
+                                    lammps_input=lammps_input,
+                                    time_file=time_file,
+                                    time_column=time_column,
+                                    step_column=step_column,
                                     quiet=quiet)
         except ChangingAtomsInDump as exc:
             if policy != 'error':
@@ -282,6 +350,7 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                 raise
             raise ValueError(_ragged_frames_message(
                 trajectory_path, str(exc))) from exc
+    aselist = None
     try:
         traj = Trajectory.load_file(trajectory_path)
     except Exception:
@@ -320,6 +389,14 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         traj = Trajectory.from_atoms(aselist)
     if timestep is not None:
         traj.set_timestep(timestep)
+    else:
+        inferred = resolve_timestep_fs(
+            _timestep_candidates(traj, aselist, trajectory_path,
+                                 time_file, time_column, step_column,
+                                 units),
+            quiet=quiet)
+        if inferred is not None:
+            traj.set_timestep(inferred)
     if units is not None:
         traj.apply_unit_conversion(**UNIT_SYSTEMS[units])
     dtype = parse_precision(precision)
@@ -823,6 +900,15 @@ def _frames_parser():
              'the dump already contains an "element" column so no element '
              'list needs to be supplied.')
     p.add_argument(
+        '--lammps-input', metavar='FILE', dest='lammps_input',
+        default=None,
+        help='The LAMMPS input script of the run that wrote the dump. '
+             'Read for the unit system and the length of an MD step, '
+             'which together with the dump interval give the time '
+             'between frames. A script that could have redefined '
+             'either, by a jump or a second timestep command, is not '
+             'used and says so.')
+    p.add_argument(
         '--changing-atoms', dest='changing_atoms', default=None,
         choices=CHANGING_ATOMS_POLICIES,
         help='What to do with a file whose frames do not all hold the '
@@ -897,7 +983,23 @@ def _traj_parser():
     p = ArgumentParser(add_help=False)
     p.add_argument(
         '--timestep', type=float, default=None, metavar='FS',
-        help='Override the trajectory timestep in femtoseconds.')
+        help='The time between frames in femtoseconds. Overrides what '
+             'the file states and what --lammps-input or --time-file '
+             'would give.')
+    p.add_argument(
+        '--time-file', metavar='FILE', dest='time_file', default=None,
+        help='A file written beside the trajectory holding a time '
+             'column, such as a LAMMPS fix ave/time table, an i-PI '
+             'output file or a Quantum ESPRESSO .evp file. The frames '
+             'of a dump are matched to its rows by step number; for '
+             'any other format its rows are taken to be the frames.')
+    p.add_argument(
+        '--time-column', metavar='NAME', dest='time_column', default=None,
+        help='Name or 1-based number of the time column of --time-file, '
+             'for a file that does not name its columns.')
+    p.add_argument(
+        '--step-column', metavar='NAME', dest='step_column', default=None,
+        help='Name or 1-based number of its step column.')
     p.add_argument(
         '--recenter', action='store_true',
         help='Recenter positions and velocities before analysis.')
@@ -1257,6 +1359,12 @@ def _prepare_frames(args, allow_structures=True):
                                                'auto'),
                              ignore_positions=getattr(
                                  args, 'ignore_positions', False),
+                             lammps_input=args.lammps_input,
+                             time_file=getattr(args, 'time_file', None),
+                             time_column=getattr(args, 'time_column',
+                                                 None),
+                             step_column=getattr(args, 'step_column',
+                                                 None),
                              quiet=args.quiet)
 
     if args.index is not None:

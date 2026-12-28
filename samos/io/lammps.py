@@ -8,6 +8,10 @@ from ase.data import atomic_masses, chemical_symbols
 from samos.structurelist import StructureList
 from samos.trajectory import Trajectory
 from samos.utils.units import UNIT_SYSTEMS as _LAMMPS_UNITS
+from samos.utils.units import FS_PER_TIME_UNIT
+from samos.io.lammps_input import read_lammps_input
+from samos.io.timefile import read_step_time
+from samos.io.timestep import even_spacing, resolve_timestep_fs
 from samos.utils.precision import PRECISIONS, parse_precision
 
 #  only matches positive integers
@@ -67,6 +71,35 @@ def get_position_indices(header_list):
         if found:
             return True, postfix, idc
     return False, None, None
+
+
+#: The blocks a dump carries before ITEM: TIMESTEP, written by
+#: dump_modify units yes and time yes.  Name -> how the line under the
+#: header reads.  Extend here for another optional block.
+OPTIONAL_HEADERS = {
+    'ITEM: UNITS': ('unit_style', str.strip),
+    'ITEM: TIME': ('time', float),
+}
+
+
+def read_optional_header(lines):
+    """
+    The optional blocks at the front of a frame's header.
+
+    :param lines: The frame's first lines.
+    :returns: ``(values, nlines)``, *values* holding what each block
+        named and *nlines* how many lines they took.
+    """
+    values = {}
+    index = 0
+    while index + 1 < len(lines):
+        block = OPTIONAL_HEADERS.get(lines[index].strip())
+        if block is None:
+            break
+        name, read = block
+        values[name] = read(lines[index + 1])
+        index += 2
+    return values, index
 
 
 def read_step_info(lines, lidx=0, start=False, additional_kw=[], quiet=False):
@@ -549,6 +582,93 @@ def _build_structure_list(filename, positions, types, cells,
     return structures
 
 
+def _timestep_candidates(filename, timesteps, frame_times, dump_units,
+                         units, istep, lammps_input, time_file,
+                         time_column, step_column):
+    """
+    What every source has to say about the time between frames.
+
+    The dump states how many MD steps lie between the frames that were
+    kept, so a source that gives femtoseconds per step is enough.
+
+    :param timesteps: The LAMMPS step of every frame kept.
+    :param frame_times: Its ITEM: TIME entry, or None per frame.
+    :param str dump_units: The ITEM: UNITS entry, if the dump has one.
+    :param str units: The unit system the caller named.
+    :raises UserWarning: What was read and could not be used.  Warned
+        rather than printed, since a quiet read still has to say why a
+        file the caller pointed at was passed over.
+    :returns: Pairs of a source description and a value in fs.
+    :raises ValueError: If a source contradicts the dump.
+    """
+    candidates = []
+    steps_between = even_spacing(timesteps)
+    unit_style = dump_units or units
+
+    if frame_times and all(t is not None for t in frame_times):
+        between = even_spacing(frame_times)
+        if between is None:
+            warn('The ITEM: TIME entries of {} are not evenly spaced, '
+                 'so they give no timestep.'.format(filename))
+        elif unit_style in FS_PER_TIME_UNIT:
+            candidates.append(('the ITEM: TIME entries of the dump',
+                               between * FS_PER_TIME_UNIT[unit_style]))
+        else:
+            warn('{} holds ITEM: TIME entries but nothing says what '
+                 'unit system they are in. Pass --units to use '
+                 'them.'.format(filename))
+
+    if dump_units is not None and units is None:
+        warn('{} states it was written in {} units, and its arrays were '
+             'read as they stand. Pass --units {} to convert '
+             'them.'.format(filename, dump_units, dump_units))
+
+    if lammps_input is not None:
+        read = read_lammps_input(lammps_input, dump_file=filename)
+        for note in read.notes:
+            warn('{}: {}'.format(lammps_input, note))
+        if (read.dump_every is not None and steps_between is not None
+                and read.dump_every * istep != steps_between):
+            raise ValueError(
+                '{} writes a frame every {} step(s), which with --istep '
+                '{} would be {} step(s) between frames, but {} has {}. '
+                'The input script does not belong to this dump.'.format(
+                    lammps_input, read.dump_every, istep,
+                    read.dump_every * istep, filename,
+                    int(steps_between)))
+        if read.fs_per_step is not None and steps_between is not None:
+            candidates.append(('the input script {}'.format(lammps_input),
+                               read.fs_per_step * steps_between))
+
+    if time_file is not None:
+        steps, times_fs = read_step_time(
+            time_file, step_column=step_column, time_column=time_column,
+            units=units)
+        if steps is None:
+            raise ValueError(
+                '{} has no column naming the step, so its times cannot '
+                'be matched to the frames of {}. Pass --step-column '
+                'with its name or its number.'.format(time_file, filename))
+        by_step = dict(zip(steps.tolist(), times_fs.tolist()))
+        matched = []
+        for step in timesteps:
+            if step not in by_step:
+                raise ValueError(
+                    'Step {} of {} is in no row of {}.'.format(
+                        step, filename, time_file))
+            matched.append(by_step[step])
+        between = even_spacing(matched)
+        if between is None:
+            raise ValueError(
+                'The times {} gives for the frames of {} are not evenly '
+                'spaced, so they give no timestep.'.format(
+                    time_file, filename))
+        candidates.append(('the time column of {}'.format(time_file),
+                           between))
+
+    return candidates
+
+
 def read_lammps_dump(filename, elements=None,
                      elements_file=None, types=None, timestep=None,
                      mass_types=None,
@@ -560,7 +680,9 @@ def read_lammps_dump(filename, elements=None,
                      s_conv=1.0, v_conv=1.0,
                      additional_keywords_dump=[], quiet=False,
                      istep=1, nsteps=None, units=None,
-                     on_changing_atoms='error', precision='auto'):
+                     on_changing_atoms='error', precision='auto',
+                     lammps_input=None, time_file=None,
+                     time_column=None, step_column=None):
     """
     Read a filedump from lammps.
     It expects atomid to be printed.
@@ -671,11 +793,17 @@ def read_lammps_dump(filename, elements=None,
     # indices of positions, velocities etc...
     with open(filename) as f:
         # first doing a check
-        lines = [next(f) for _ in range(9)]
+        lines = []
+        for line in f:
+            lines.append(line)
+            if len(lines) == 9 + 2 * len(OPTIONAL_HEADERS):
+                break
+        first_header, noptional = read_optional_header(lines)
+        dump_units = first_header.get('unit_style')
         (nat_must, atomid_idx, element_idx, type_idx,
          has_pos, postype, posids, imgids, has_vel, velids,
          has_frc, frcids, additional_ids_dump) = read_step_info(
-            lines, lidx=0, start=True,
+            lines[noptional:noptional + 9], lidx=noptional, start=True,
             additional_kw=additional_keywords_dump, quiet=quiet)
 
         if ignore_forces:
@@ -708,6 +836,7 @@ def read_lammps_dump(filename, elements=None,
 
     positions = []
     timesteps = []
+    frame_times = []
     cells = []
     if has_vel:
         velocities = []
@@ -727,15 +856,17 @@ def read_lammps_dump(filename, elements=None,
     additional_arrays = {kw: [] for kw in additional_keywords_dump}
 
     with open(filename) as f:
+        nheader = 9 + noptional
         while True:
-            step_info = [f.readline() for _ in range(9)]
+            step_info = [f.readline() for _ in range(nheader)]
             if ''.join(step_info) == '':
                 if not quiet:
                     print(f'End reached at line {lidx}, stopping')
                 break
+            optional, _ = read_optional_header(step_info)
             nat, timestep_, cell = read_step_info(
-                step_info, lidx=lidx, start=False, quiet=quiet)
-            lidx += 9
+                step_info[noptional:], lidx=lidx, start=False, quiet=quiet)
+            lidx += nheader
 
             # these are read as strings
             body = read_body(f, nat, lidx=lidx)
@@ -802,6 +933,7 @@ def read_lammps_dump(filename, elements=None,
                     positions.append(
                         pos_2_absolute(cell, pos, postype, images))
                 timesteps.append(timestep_)
+                frame_times.append(optional.get('time'))
                 cells.append(cell)
                 if ragged:
                     symbols_kept.append(symbols)
@@ -862,8 +994,17 @@ def read_lammps_dump(filename, elements=None,
         traj.set_velocities(velocities)
     if has_frc:
         traj.set_forces(forces)
-    if timestep:
+    if timestep is not None:
         traj.set_timestep(timestep)
+    else:
+        inferred = resolve_timestep_fs(
+            _timestep_candidates(
+                filename, timesteps, frame_times, dump_units, units,
+                istep, lammps_input, time_file, time_column,
+                step_column),
+            quiet=quiet)
+        if inferred is not None:
+            traj.set_timestep(inferred)
     for key, arr in additional_arrays.items():
         traj.set_array(key, np.array(arr))
     if thermo_file:
@@ -917,7 +1058,23 @@ def _build_parser():
                         help=('The input file of lammps containing '
                               'the masses of the types'))
     parser.add_argument('--timestep', type=float,
-                        help='The timestep of the trajectory printed')
+                        help='The time between frames in femtoseconds. '
+                             'Overrides what the dump states and what '
+                             '--lammps-input or --time-file would give.')
+    parser.add_argument('--lammps-input', metavar='FILE',
+                        help='The LAMMPS input script of the run that '
+                             'wrote the dump, read for the unit system '
+                             'and the length of an MD step.')
+    parser.add_argument('--time-file', metavar='FILE',
+                        help='A file holding a time column, matched to '
+                             'the frames by step number.')
+    parser.add_argument('--time-column', metavar='NAME',
+                        help='Name or 1-based number of its time '
+                             'column, for a file that does not name '
+                             'its columns.')
+    parser.add_argument('--step-column', metavar='NAME',
+                        help='Name or 1-based number of its step '
+                             'column.')
     parser.add_argument(
         '--units', default=None, choices=sorted(_LAMMPS_UNITS),
         help='LAMMPS unit system. Sets all conversion factors automatically. '
