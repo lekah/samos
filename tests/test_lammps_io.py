@@ -978,5 +978,64 @@ class TestWrappedPositions(unittest.TestCase):
         self.assertTrue(structures.positions_wrapped)
 
 
+class TestUnnamedAtoms(unittest.TestCase):
+    """
+    A dump with no element column and no type map used to name every
+    atom H without saying so at any verbosity, which gets both the
+    labels and the masses wrong.
+    """
+
+    def _dump(self, columns='id xu yu zu', body=None):
+        fh = tempfile.NamedTemporaryFile('w', suffix='.lammpstrj',
+                                         delete=False)
+        fh.write('ITEM: TIMESTEP\n0\n'
+                 'ITEM: NUMBER OF ATOMS\n2\n'
+                 'ITEM: BOX BOUNDS pp pp pp\n'
+                 '0.0 10.0\n0.0 10.0\n0.0 10.0\n'
+                 'ITEM: ATOMS {}\n'.format(columns)
+                 + (body or '1 0.0 0.0 0.0\n2 1.0 1.0 1.0\n'))
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def _read(self, path, **kwargs):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            traj = read_lammps_dump(path, quiet=True, **kwargs)
+        return traj, [str(w.message) for w in caught]
+
+    def test_no_element_and_no_type_column_warns(self):
+        traj, caught = self._read(self._dump())
+        self.assertEqual(list(traj.get_types()), ['H', 'H'])
+        hits = [m for m in caught if 'hydrogen' in m]
+        self.assertEqual(len(hits), 1)
+        self.assertIn('--lammps-elements', hits[0])
+
+    def test_an_unmapped_type_column_warns(self):
+        traj, caught = self._read(
+            self._dump(columns='id type xu yu zu',
+                       body='1 1 0.0 0.0 0.0\n2 2 1.0 1.0 1.0\n'))
+        self.assertEqual(list(traj.get_types()), ['H', 'H'])
+        hits = [m for m in caught if 'hydrogen' in m]
+        self.assertEqual(len(hits), 1)
+        self.assertIn('--lammps-types', hits[0])
+
+    def test_the_warning_names_the_file(self):
+        path = self._dump()
+        _, caught = self._read(path)
+        self.assertIn(os.path.basename(path),
+                      [m for m in caught if 'hydrogen' in m][0])
+
+    def test_a_named_dump_does_not_warn(self):
+        _, caught = self._read(self._dump(), elements=['Li', 'O'])
+        self.assertEqual([m for m in caught if 'hydrogen' in m], [])
+
+    def test_an_element_column_does_not_warn(self):
+        _, caught = self._read(
+            self._dump(columns='id element xu yu zu',
+                       body='1 Li 0.0 0.0 0.0\n2 O 1.0 1.0 1.0\n'))
+        self.assertEqual([m for m in caught if 'hydrogen' in m], [])
+
+
 if __name__ == '__main__':
     unittest.main()

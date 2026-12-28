@@ -18,34 +18,60 @@ class MinimumImage:
     """
     Shortest periodic distances and displacement vectors for one cell.
 
-    Two wrong-but-tempting schemes preceded this one, and both used to
-    live in this module:
+    The cell is Minkowski-reduced at construction, which puts the
+    nearest image among the 27 immediate neighbours, and every call
+    tests those.  The reduction is the expensive part, so it happens
+    once here; ase.geometry.find_mic is exact in the same way and
+    redoes it on every call.
 
-    * Wrapping each fractional component to (-0.5, 0.5] picks one
-      periodic image without ever comparing it to the others.  It is
-      exact only for a rectangular cell; for an fcc primitive cell it
-      gets a quarter of all pairs wrong, by up to 1.8 A.
-    * Testing the eight corners of the cell does compare, and is exact
-      for a reduced cell, but a strongly skewed cell puts the nearest
-      image further than one cell vector away, out of reach of those
-      eight.
-
-    Minkowski-reducing the cell first makes the nearest image one of
-    the 27 immediate neighbours, so testing those is exact for any
-    cell.  The reduction is the expensive part, which is why it happens
-    once here rather than once per call.  See ase.geometry.find_mic,
-    which is correct in the same way but redoes the reduction on every
-    call and so runs several times slower in a loop.
-
-    Like any minimum-image scheme, this is only meaningful for
-    distances below half the cell's narrowest width.
+    Distances hold up to :attr:`max_radius`.  An isolated system, which
+    is what an absent *cell* and a False *pbc* each mean, has no images
+    to look for, and every method then reports the displacement it was
+    handed.
     """
 
     # Offsets of the 27 immediate neighbour cells, origin included.
     _OFFSETS = np.array(list(itertools.product((-1, 0, 1), repeat=3)))
 
-    def __init__(self, cell):
-        cell = np.asarray(cell, dtype=float)
+    def __init__(self, cell=None, pbc=None):
+        """
+        :param cell:
+            The 3x3 cell, rows being the lattice vectors.  None for an
+            isolated system.
+        :param pbc:
+            The boundary conditions, as one flag or three.  None, the
+            default, reads them off *cell*: a cell that spans a volume
+            is taken to be periodic and anything else isolated.
+        :raises ValueError:
+            If *pbc* is periodic in some directions but not all, or if
+            it says the system is periodic and *cell* does not span a
+            volume.
+        """
+        cell = None if cell is None else np.asarray(cell, dtype=float)
+        # The volume against the cube of the longest lattice vector,
+        # which is the largest volume those lengths could enclose.
+        # A ratio, so the test is independent of the scale of the cell.
+        has_valid_cell = cell is not None and abs(np.linalg.det(cell)) > (
+            1e-10 * np.linalg.norm(cell, axis=1).max() ** 3)
+
+        if pbc is not None:
+            pbc = np.broadcast_to(np.asarray(pbc, dtype=bool), (3,))
+            if pbc.any() and not pbc.all():
+                raise ValueError(
+                    'pbc is periodic in {} of the three directions. '
+                    'Only a fully periodic or a fully isolated system '
+                    'is supported.'.format(int(pbc.sum())))
+
+        self._periodic = bool(pbc.all() if pbc is not None
+                              else has_valid_cell)
+        if self._periodic and not has_valid_cell:
+            raise ValueError(
+                'pbc says the system is periodic and the cell given '
+                'does not span a volume. A periodic system needs three '
+                'lattice vectors that do.')
+        if not self._periodic:
+            return
+
         reduced, _ = minkowski_reduce(cell)
         self._cell = reduced
         self._cellI = np.linalg.inv(reduced)
@@ -56,20 +82,18 @@ class MinimumImage:
     @property
     def max_radius(self):
         """
-        Largest distance at which a minimum-image analysis is unbiased.
+        Largest distance at which minimum-image counting is unbiased:
+        half the shortest lattice vector of the reduced basis, so a
+        property of the lattice rather than of the cell as supplied.
 
-        Two periodic copies of the same atom are separated by a lattice
-        vector t, so both can sit within r of another atom as soon as
-        |t| <= 2r.  Beyond half the shortest lattice vector, a pair
-        therefore has more than one image in range while minimum-image
-        counting keeps only the nearest, and histograms come out low.
+        Two copies of one atom are a lattice vector t apart, so both
+        are within r of another atom once |t| <= 2r, and counting the
+        nearest alone then loses pairs.
 
-        The shortest lattice vector is read off the Minkowski-reduced
-        basis, so this is a property of the lattice and not of the cell
-        the caller happened to supply.  It is a weaker limit than the
-        familiar half-narrowest-width rule, which exists to keep naive
-        wrapping honest rather than to keep counting honest.
+        Infinite for an isolated system.
         """
+        if not self._periodic:
+            return np.inf
         return 0.5 * self._shortest_lattice_vector
 
     def _wrapped(self, diff):
@@ -77,6 +101,8 @@ class MinimumImage:
 
     def distances(self, diff):
         """Shortest periodic distance for each row of *diff*."""
+        if not self._periodic:
+            return np.linalg.norm(np.asarray(diff, dtype=float), axis=1)
         return cdist(self._wrapped(diff), self._images).min(axis=1)
 
     def vectors(self, diff):
@@ -87,9 +113,36 @@ class MinimumImage:
         to the first of the equidistant images, which is the one with
         the most negative offset.
         """
+        if not self._periodic:
+            return np.asarray(diff, dtype=float)
         wrapped = self._wrapped(diff)
         closest = cdist(wrapped, self._images).argmin(axis=1)
         return wrapped - self._images[closest]
+
+
+def frames_are_periodic(structures, frames):
+    """
+    Whether the sampled frames are periodic, as one flag for the run.
+
+    :param structures: The :class:`~samos.structurelist.StructureList`.
+    :param frames: Indices of the frames that will be sampled.
+    :raises ValueError:
+        If the frames do not agree, or if a frame is periodic in some
+        directions but not all.
+    """
+    pbc = np.array([structures.get_frame_pbc(frame) for frame in frames])
+    periodic = pbc.all(axis=1)
+    if not (periodic | ~pbc.any(axis=1)).all():
+        raise ValueError(
+            'A frame is periodic in some directions but not all. Only '
+            'a fully periodic or a fully isolated system is '
+            'supported.')
+    if periodic.any() and not periodic.all():
+        raise ValueError(
+            'The sampled frames do not agree on their boundary '
+            'conditions: {} of {} are periodic. Analyse them '
+            'separately.'.format(int(periodic.sum()), len(frames)))
+    return bool(periodic.all())
 
 
 def is_orthorhombic(cell, rtol=1e-10):
@@ -150,10 +203,7 @@ def _image_offsets(cell, radius):
     How many repeats a direction needs is set by the cell's
     perpendicular width there -- the volume over the area of the
     opposite face -- which is the spacing of the lattice planes that
-    direction stacks, and not by the length of the lattice vector.
-    The two agree only for an orthorhombic cell; a skewed one is
-    narrower than its vectors are long, and using the lengths would
-    leave images in range untiled.
+    direction stacks.
     """
     cell = np.asarray(cell, dtype=float)
     volume = abs(np.linalg.det(cell))
@@ -171,54 +221,52 @@ def pairs_within(positions_1, positions_2, radius, algorithm,
     """
     Every periodic pair closer than *radius*, and how far apart it is.
 
-    Three algorithms:
+    Four algorithms:
 
+    ``'free'``
+        A pair of k-d trees in open space, for an isolated system.  No
+        cell is read and no *radius* is too large.
     ``'ortho'``
-        A pair of k-d trees over the periodic box.  Only builds the
-        pairs that are actually within *radius*, so it costs O(N) in
-        both time and memory, but it needs an orthorhombic *cell*.
+        A pair of k-d trees over the periodic box, O(N) in time and
+        memory, for an orthorhombic *cell*.
     ``'skew'``
-        Every pair against all 27 neighbour images via *mic*.  Exact
-        for any cell shape, and O(N^2) in both time and memory.
+        Every pair against all 27 neighbour images via *mic*, exact for
+        any cell shape and O(N^2) in time and memory.
     ``'images'``
         Species 2 tiled over every periodic image that reaches within
         *radius*, then one k-d tree query against the untiled species
-        1.  Exact for any cell shape and at any radius.
+        1.  Exact for any cell shape and at any radius, at one copy of
+        species 2 per image: a radius of twice the cell width is 125
+        copies.
 
-    The first two give the same answer as each other: both report the
-    distance to the *nearest* periodic image only, so both are biased
-    low beyond ``MinimumImage.max_radius`` and in the same way -- see
-    :meth:`BaseAnalyzer._check_radius`.  ``'images'`` is the one that
-    is not, because it counts every image in range rather than the
-    closest.  Inside that limit it agrees with the other two; past it
-    they lose pairs and it does not.
-
-    What that costs: tiling to *radius* copies species 2 once per
-    image, and the number of images grows as the cube of the radius
-    over the cell width.  A radius of twice the width is 125 copies.
+    ``'ortho'`` and ``'skew'`` report the distance to the nearest image
+    alone, so they agree with each other and are biased low beyond
+    ``MinimumImage.max_radius`` -- see
+    :meth:`BaseAnalyzer._check_radius`.  ``'images'`` counts every
+    image in range and holds at any radius.
 
     :param bool wrapped:
-        For ``'ortho'`` and ``'images'``: skip folding *positions_1*
-        and *positions_2* into the cell, because the caller already
-        did so.  A caller that queries the same frame for several
-        species pairs can fold every atom once and pass the same
-        wrapped array in for each pair, rather than this function
-        folding the same atoms again for every pair that touches them.
-        Ignored for ``'skew'``, which never wraps --
-        :class:`MinimumImage` finds the nearest periodic image
-        directly from unwrapped positions.
+        For ``'ortho'`` and ``'images'``: *positions_1* and
+        *positions_2* are already folded into the cell.  A caller that
+        queries one frame for several species pairs folds every atom
+        once and passes the same arrays in for each.  Ignored for
+        ``'skew'``, which reads unwrapped positions.
 
     :returns:
         ``(i, j, d)``.  *i* indexes *positions_1* and *j* indexes
         *positions_2*, both locally; *d* holds the distances.  Under
         ``'images'`` a row of *positions_2* appears once per image of
-        it that is in range, so a *j* can repeat with several
-        different *d*.  Pairs of an atom with itself are not filtered
-        out here, because whether two rows are the same atom is the
-        caller's bookkeeping; under ``'images'`` that includes the
-        atom's own images, which sit at a real distance and are real
-        neighbours, unlike the copy of it in the home cell.
+        it in range, so a *j* can repeat with several different *d*.
+        Pairs of an atom with itself are left in, since whether two
+        rows are the same atom is the caller's bookkeeping.
     """
+    if algorithm == 'free':
+        found = cKDTree(np.asarray(positions_1, dtype=float)
+                        ).sparse_distance_matrix(
+            cKDTree(np.asarray(positions_2, dtype=float)), radius,
+            output_type='ndarray')
+        return found['i'], found['j'], found['v']
+
     if algorithm == 'images':
         cell = np.asarray(cell, dtype=float)
         p1 = positions_1 if wrapped else _wrap_into_cell(positions_1, cell)
@@ -247,8 +295,8 @@ def pairs_within(positions_1, positions_2, radius, algorithm,
 
     if algorithm != 'skew':
         raise ValueError(
-            "algorithm must be 'ortho', 'skew' or 'images', got "
-            '{!r}'.format(algorithm))
+            "algorithm must be 'free', 'ortho', 'skew' or 'images', "
+            'got {!r}'.format(algorithm))
 
     n_1, n_2 = len(positions_1), len(positions_2)
     i, j = np.divmod(np.arange(n_1 * n_2), n_2)
@@ -269,6 +317,7 @@ class BaseAnalyzer(metaclass=ABCMeta):
         """
         self._structures = None
         self._verbosity = 1
+        self._radius_warned = False
         if kwargs:
             raise TypeError(
                 '{} got unexpected keyword argument(s): {}'.format(
@@ -294,10 +343,7 @@ class BaseAnalyzer(metaclass=ABCMeta):
         """
         The frames set with :meth:`set_structures`.
 
-        :raises ValueError:
-            If none were set.  Reading ``self._structures`` directly
-            used to give an AttributeError from deep inside
-            :meth:`run`.
+        :raises ValueError: If none were set.
         """
         if self._structures is None:
             raise ValueError(
@@ -305,14 +351,55 @@ class BaseAnalyzer(metaclass=ABCMeta):
                 'method, or pass structures=... to the constructor.')
         return self._structures
 
+    def _select_frames(self, istart, istop, stepsize):
+        """
+        The frame indices a run samples, and the start of that run:
+        the radius warning is armed again here, so each run warns at
+        most once.
+
+        :param int istart: The first frame, inclusive.
+        :param int istop: The last frame, exclusive, or None for the
+            end of the trajectory.
+        :param int stepsize: The stride over frames.
+        :returns: The indices, as an integer array.
+        :raises ValueError:
+            If *istop* is past the last frame, or the range holds no
+            frame at all.
+        """
+        self._radius_warned = False
+        nstep = self.structures.nstep
+        if istop is None:
+            istop = nstep
+        elif istop > nstep:
+            raise ValueError('Istop ({}) is higher than the number of '
+                             'frames ({})'.format(istop, nstep))
+        frames = np.arange(istart, istop, stepsize)
+        if not len(frames):
+            raise ValueError(
+                'No frames selected: istart={}, istop={}, stepsize={} '
+                'over {} frame(s).'.format(
+                    istart, istop, stepsize, nstep))
+        return frames
+
+    def _periodicity(self, frames):
+        """
+        Whether the sampled frames are periodic, saying so when they
+        are not.
+
+        :param frames: The indices to read, as :meth:`_select_frames`
+            returns them.
+        :returns: One flag for the run.
+        :raises ValueError: As :func:`frames_are_periodic`.
+        """
+        periodic = frames_are_periodic(self.structures, frames)
+        if not periodic and self._verbosity > 0:
+            print('{}: measuring in open space, because the system is '
+                  'isolated.'.format(type(self).__name__))
+        return periodic
+
     def _check_radius(self, max_radius, radius, what='radius'):
         """
-        Warn, at most once per run, if *radius* is too large for the
-        cell to support unbiased minimum-image counting.
-
-        A warning rather than an error: the result is biased low past
-        this point, not meaningless, and callers have been computing
-        RDFs out to it for years.
+        Warn, at most once per run, if *radius* exceeds *max_radius*.
 
         Takes *max_radius* as a number rather than a
         :class:`MinimumImage`, because the orthorhombic path knows it
@@ -320,7 +407,7 @@ class BaseAnalyzer(metaclass=ABCMeta):
         """
         if radius <= max_radius:
             return
-        if getattr(self, '_radius_warned', False):
+        if self._radius_warned:
             return
         self._radius_warned = True
         warn('{} of {:.3f} A exceeds half the shortest lattice vector '
@@ -331,9 +418,9 @@ class BaseAnalyzer(metaclass=ABCMeta):
              stacklevel=3)
 
     @staticmethod
-    def _choose_algorithm(structures, frames, method):
+    def _choose_algorithm(structures, frames, method, periodic=True):
         """
-        Pick ``'ortho'`` or ``'skew'`` for each sampled frame.
+        Pick the pair-finding algorithm for each sampled frame.
 
         The choice is made from the cells alone, before any distance is
         computed, so ``method='ortho'`` on a skewed cell fails at once
@@ -345,17 +432,29 @@ class BaseAnalyzer(metaclass=ABCMeta):
         :param frames: Indices of the frames that will be sampled.
         :param str method:
             ``'auto'``, ``'ortho'``, ``'skew'`` or ``'images'``.
-            ``'auto'`` never picks ``'images'``: it changes what is
-            counted, not just how, so it is only ever used when asked
-            for by name.
+            ``'auto'`` picks between the first two; ``'images'``
+            changes what is counted, so it is used only when named.
+        :param bool periodic:
+            Whether the frames have a lattice to find images in.  False
+            leaves ``'free'`` as the only algorithm there is.
         :returns:
-            ``(algorithms, message)`` -- one algorithm name per entry of
-            *frames*, and the line to print saying what was chosen.
+            ``(algorithms, message)`` -- one algorithm name per entry
+            of *frames*, and the line to print saying what was chosen.
+            The message is None for an isolated system, which
+            :meth:`_periodicity` has already reported.
         """
         if method not in ('auto', 'ortho', 'skew', 'images'):
             raise ValueError(
                 "method must be 'auto', 'ortho', 'skew' or 'images', "
                 'got {!r}'.format(method))
+
+        if not periodic:
+            if method != 'auto':
+                raise ValueError(
+                    "method={!r} counts periodic images, and this "
+                    'system is isolated. Use the default '
+                    "method='auto'.".format(method))
+            return np.full(len(frames), 'free'), None
 
         if method == 'skew':
             # No need to look at the cells at all.
@@ -416,61 +515,40 @@ class RDF(BaseAnalyzer):
 
         Each sampled frame is normalised by its own number density and
         the results are averaged, so g(r) is the mean of the per-frame
-        g(r).  For a fixed cell this is the same as normalising the
-        summed histogram once; for a variable cell it is not, and the
-        alternatives (normalising by the mean volume, or by the mean
-        density) differ from this one by the covariance between the
-        pair count and the volume.
-
-        The ideal-gas reference an atom is compared against excludes
-        the atom itself, so a species paired with itself is normalised
-        by N-1 rather than N.  Without that, g(r) of a like pair tends
-        to (N-1)/N at large r instead of 1.
+        g(r).  The ideal-gas reference an atom is compared against
+        excludes the atom itself, so a species paired with itself is
+        normalised by N-1.
 
         Frames need not hold the same atoms: the species indices and
-        the normalisation are worked out per frame, so a plain
-        :class:`~samos.structurelist.StructureList` of unrelated
-        structures works as well as a
-        :class:`~samos.trajectory.Trajectory`.  A frame that holds none
-        of a pair's species contributes nothing to that pair and still
-        counts in the average, so for a set of mixed composition g(r)
-        tends to the fraction of frames containing both species rather
-        than to 1.  That is the composition-averaged correlation of the
-        set; average only over the frames that contain the pair if you
-        want the conditional one instead.
+        the normalisation are worked out per frame.  A frame that holds
+        none of a pair's species contributes nothing to that pair and
+        still counts in the average, so over frames of mixed
+        composition g(r) is scaled by the fraction of frames holding
+        both species.
 
-        The ``int_*`` arrays are running neighbour counts and carry no
-        volume factor, so they are unaffected by either of the above.
-        Each entry sums whole bins, so it is the count inside the outer
-        edge of that bin, half a binsize beyond the matching entry of
-        ``radii_*``, which holds bin centres.
+        Four arrays come out per pair: ``radii_*``, the bin centres;
+        ``pairdens_*``, the number density of species 2 at a distance r
+        from an atom of species 1, in A^-3; ``int_*``, the running
+        neighbour count inside the outer edge of each bin, half a
+        binsize beyond the matching ``radii_*``; and ``rdf_*``, the
+        pair density over the mean density of species 2.  An isolated
+        system has no mean density, so it reports the first three and
+        sets the ``periodic`` attribute of the result to False.
 
         Distances come from :func:`pairs_within`, which under the
         default methods reports the distance to the nearest periodic
         image.  A *radius* beyond ``MinimumImage.max_radius`` then
-        biases g(r) low -- see there -- and warns.
+        biases g(r) low and warns.
 
         ``method='images'`` lifts that limit by tiling the cell out to
-        *radius* and counting every image, so g(r) is unbiased however
-        far out it is asked for.  Three things change with it, all of
-        them because the tiled system is infinite rather than N atoms
-        in one box:
-
-        * An atom's own periodic images are neighbours.  In a crystal
-          they are the whole of the long-range order, so leaving them
-          out would flatten g(r) past the first cell.  Only the copy
-          in the home cell, at zero separation, is excluded.
-        * The ideal-gas reference is the full count of species 2, not
-          N-1, so a like pair's g(r) comes out lower by N/(N-1) than
-          the same run under ``'ortho'``.  For a few hundred atoms
-          that is a fraction of a percent; for ten it is ten percent.
-        * A single atom of a species now has a g(r) with itself --
-          the lattice it generates -- where the other methods have
-          nothing to report and skip the pair.
-
-        The cost is the tiling: the number of copies grows as the cube
-        of the radius over the cell width, so asking for twice the
-        width makes 125 of them.
+        *radius*, which changes three things: an atom's own images are
+        neighbours, all but the copy at zero separation in the home
+        cell; the ideal-gas reference is the full count of species 2
+        rather than N-1, lowering a like pair's g(r) by N/(N-1); and a
+        single atom of a species has a g(r) with itself, the lattice it
+        generates.  The tiling costs one copy of species 2 per image,
+        and the number of images grows as the cube of the radius over
+        the cell width.
 
         :param float radius:
             The radius for the calculation of the RDF
@@ -489,12 +567,15 @@ class RDF(BaseAnalyzer):
             forces the exact-for-any-cell path even when the cell is
             orthorhombic.  The two agree to rounding, so ``'skew'`` is
             useful as a check on ``'ortho'``.  ``'images'`` counts
-            every periodic image within *radius* instead of the
-            nearest one; see below.  ``'auto'`` never selects it.  See
+            every periodic image within *radius*; see above.  All three
+            count periodic images, so an isolated system takes
+            ``'auto'`` alone, which measures in open space.  See
             :func:`pairs_within`.
         :raises ValueError:
-            On an unknown *method*, or ``method='ortho'`` with a cell
-            that is not diagonal with positive edges.
+            On an unknown *method*, on ``method='ortho'`` with a cell
+            that is not diagonal with positive edges, on any *method*
+            but ``'auto'`` for an isolated system, and on frames that
+            do not agree on their boundary conditions.
         """
         def get_indices(spec, chem_sym):
             """
@@ -532,28 +613,12 @@ class RDF(BaseAnalyzer):
                     '{} can not be turned into a label'.format(spec))
 
         structures = self.structures
-        self._radius_warned = False
         fixed_cell = structures.has_fixed_cell
-
-        if istop is None:
-            istop = structures.nstep
-        elif istop > structures.nstep:
-            raise ValueError('Istop ({}) is higher than the number of '
-                             'frames ({})'.format(istop, structures.nstep))
-        frames = np.arange(istart, istop, stepsize)
-        if not len(frames):
-            # Worth saying out loud: the per-frame normalisation below
-            # would otherwise just return empty arrays, where the old
-            # whole-trajectory prefactor divided by zero.  Same wording
-            # as ADF.run, which has always checked this.
-            raise ValueError(
-                'No frames selected: istart={}, istop={}, stepsize={} '
-                'over {} frame(s).'.format(
-                    istart, istop, stepsize, structures.nstep))
-
+        frames = self._select_frames(istart, istop, stepsize)
+        periodic = self._periodicity(frames)
         algorithms, message = self._choose_algorithm(
-            structures, frames, method)
-        if self._verbosity > 0:
+            structures, frames, method, periodic)
+        if message and self._verbosity > 0:
             print('RDF: ' + message)
 
         if species_pairs is None:
@@ -616,15 +681,24 @@ class RDF(BaseAnalyzer):
                 # Tiling reaches every image in range, so the limit
                 # the guard warns about is not one this path has.
                 return None
-            mic = None if algorithm == 'ortho' else MinimumImage(cell)
+            mic = (None if algorithm == 'ortho'
+                   else MinimumImage(cell, pbc=periodic))
             max_radius = (0.5 * np.diag(cell).min() if algorithm == 'ortho'
                           else mic.max_radius)
             self._check_radius(max_radius, radius, 'RDF radius')
             return mic
 
+        def frame_volume(cell):
+            """The volume g(r) of that frame is normalised by, or None
+            for an isolated system, which has no density to compare
+            against."""
+            if not periodic:
+                return None
+            return abs(np.dot(cell[0], np.cross(cell[1], cell[2])))
+
         if fixed_cell:
             cell = structures.get_frame_cell(frames[0])
-            volume = abs(np.dot(cell[0], np.cross(cell[1], cell[2])))
+            volume = frame_volume(cell)
             mic = prepare_cell(cell, algorithms[0])
 
         # Kept inside the per-frame weight rather than applied at the
@@ -636,7 +710,7 @@ class RDF(BaseAnalyzer):
             algorithm = algorithms[iframe]
             if not fixed_cell:
                 cell = structures.get_frame_cell(index)
-                volume = abs(np.dot(cell[0], np.cross(cell[1], cell[2])))
+                volume = frame_volume(cell)
                 mic = prepare_cell(cell, algorithm)
             types = structures.get_frame_types(index)
             positions = structures.get_frame_positions(index)
@@ -736,8 +810,9 @@ class RDF(BaseAnalyzer):
                           * np.histogram(distances, bins=nbins,
                                          range=(0, radius))[0])
                 entry['hist'] += counts
-                entry['hist_by_density'] += (
-                    counts * volume / n_neighbours_ideal)
+                if periodic:
+                    entry['hist_by_density'] += (
+                        counts * volume / n_neighbours_ideal)
 
         radii = 0.5*(bin_edges[:-1]+bin_edges[1:])
         shortest_distance_all = np.inf
@@ -753,13 +828,22 @@ class RDF(BaseAnalyzer):
         rdf_res.set_attr('species_pairs',
                          [(entry['spec1'], entry['spec2'])
                           for entry in plan])
+        rdf_res.set_attr('periodic', periodic)
+        # The surface of the sphere a bin sits on, times its width.
+        shell = 4.0 * np.pi * radii**2 * binsize
         for entry in plan:
             label = entry['label']
-            rdf = (entry['hist_by_density']
-                   / (4.0 * np.pi * radii**2 * binsize))
             integral = np.cumsum(entry['hist'])
 
-            rdf_res.set_array('rdf_{}'.format(label), rdf)
+            # The local number density of species 2 at a distance r
+            # from an atom of species 1, in A^-3.  g(r) is this divided
+            # by the mean density of species 2, which is where the
+            # volume of the frame comes in.
+            rdf_res.set_array('pairdens_{}'.format(label),
+                              entry['hist'] / shell)
+            if periodic:
+                rdf_res.set_array('rdf_{}'.format(label),
+                                  entry['hist_by_density'] / shell)
             rdf_res.set_array('int_{}'.format(label), integral)
             rdf_res.set_array('radii_{}'.format(label), radii)
             # n_pairs is now the number in a single frame for a fixed
@@ -812,21 +896,12 @@ class BondAnalyzer(BaseAnalyzer):
         """
         Raise unless atom *i* is the same atom in every frame.
 
-        Explicit bond topology is a list of global atom indices, so it
-        only means anything when the frames agree on their atoms.  That
-        is a property of the frames rather than of their class: a
-        :class:`~samos.structurelist.StructureList` whose frames happen
-        to hold the same atoms in the same order carries those indices
-        just as well as a :class:`~samos.trajectory.Trajectory` does,
-        which is why this tests
+        Explicit bond topology is a list of global atom indices, so
+        this tests
         :attr:`~samos.structurelist.StructureList.has_uniform_composition`
-        and not the type.
-
-        Cutoff detection has no such requirement -- it rebuilds the
-        neighbour list from each frame's own atoms -- so the check sits
-        on the three sources of explicit topology instead of on
-        :meth:`set_structures`, which would refuse frames that
-        :class:`~samos.analysis.rdf.ADF` can perfectly well handle.
+        rather than the class of the frames.  Cutoff detection reads
+        each frame's own atoms, so the check sits on the three sources
+        of explicit topology.
 
         :param str what: The source being refused, for the message.
         :param structures:
@@ -995,26 +1070,39 @@ class BondAnalyzer(BaseAnalyzer):
         # is what ADF.run and _build_adjacency consume; they coincide
         # with the global ones exactly when the composition is uniform,
         # which is the only case where explicit topology is allowed.
-        positions = self.structures.get_frame_positions(frame)
-        mic = MinimumImage(self.structures.get_frame_cell(frame))
+        structures = self.structures
+        positions = structures.get_frame_positions(frame)
+        types = structures.get_frame_types(frame)
+        cell = structures.get_frame_cell(frame)
+        periodic = frames_are_periodic(structures, [frame])
+        mic = MinimumImage(cell, pbc=periodic)
         self._check_radius(mic.max_radius,
                            max(r for _, r in cutoffs_parsed.values()),
                            'Bond cutoff')
-        types = self.structures.get_frame_types(frame)
+        algorithm = self._choose_algorithm(
+            structures, [frame], 'auto', periodic)[0][0]
+        wrapped = algorithm == 'ortho'
+        if wrapped:
+            positions = _wrap_into_box(positions, np.diag(cell))
 
-        bond_set = set()
+        found = []
         for (sp1, sp2), (r_min, r_max) in cutoffs_parsed.items():
             ind1 = np.where(types == sp1)[0]
             ind2 = np.where(types == sp2)[0]
-            for i in ind1:
-                dists = mic.distances(positions[ind2] - positions[i])
-                for j in ind2[(dists >= r_min) & (dists <= r_max)]:
-                    ji = int(j)
-                    if ji != i:
-                        bond_set.add((min(i, ji), max(i, ji)))
+            if not len(ind1) or not len(ind2):
+                continue
+            i, j, dists = pairs_within(
+                positions[ind1], positions[ind2], r_max, algorithm,
+                cell=cell, mic=mic, wrapped=wrapped)
+            first, second = ind1[i], ind2[j]
+            keep = (dists >= r_min) & (first != second)
+            found.append(np.stack([np.minimum(first[keep], second[keep]),
+                                   np.maximum(first[keep], second[keep])],
+                                  axis=1))
 
-        if bond_set:
-            return np.array(sorted(bond_set), dtype=int)
+        found = [pairs for pairs in found if len(pairs)]
+        if found:
+            return np.unique(np.concatenate(found), axis=0)
         return np.empty((0, 2), dtype=int)
 
     @staticmethod
@@ -1048,29 +1136,17 @@ class ADF(BondAnalyzer):
 
         Each sampled frame is normalised by its own number of center
         atoms and the results are averaged, so the ADF is the mean of
-        the per-frame ADFs.  For a fixed composition that is the same
-        quantity the summed histogram divided by one center count used
-        to give; for frames holding different atoms it is not, and the
-        per-frame version is the one that still means something.
+        the per-frame ADFs.  A frame holding no center atom of a
+        triplet contributes nothing to it and still counts in the
+        average, so over frames of mixed composition a triplet's ADF is
+        scaled by the fraction of frames holding its center species.
 
-        Frames need not hold the same atoms, as long as the topology is
-        detected per frame from *bonds* cutoffs: the species indices
-        and the normalisation are worked out per frame, so a plain
-        :class:`~samos.structurelist.StructureList` of unrelated
-        structures works as well as a
-        :class:`~samos.trajectory.Trajectory`.  Explicit topology --
+        Frames need not hold the same atoms where the topology is
+        detected per frame from *bonds* cutoffs.  Explicit topology --
         :meth:`~BondAnalyzer.set_bonds`,
-        :meth:`~BondAnalyzer.load_bonds_lammps`, or *static_bonds*,
-        which freezes one -- is a list of global atom indices and so
-        still needs every frame to hold the same atoms; see
+        :meth:`~BondAnalyzer.load_bonds_lammps`, or *static_bonds* --
+        is a list of global atom indices; see
         :meth:`~BondAnalyzer._require_stable_indices`.
-
-        A frame holding no center atom of a triplet contributes nothing
-        to it and still counts in the average over frames, so for a set
-        of mixed composition a triplet's ADF is scaled by the fraction
-        of frames that contain its center species.  Average only over
-        the frames containing it if you want the conditional
-        distribution instead.
 
         :param list species_triplets:
             List of (spec_left, spec_center, spec_right) tuples.
@@ -1103,18 +1179,9 @@ class ADF(BondAnalyzer):
                 "Pass species_triplets or centers, not both.")
 
         structures = self.structures
-        self._radius_warned = False
         fixed_cell = structures.has_fixed_cell
         uniform = structures.has_uniform_composition
-
-        if istop is None:
-            istop = structures.nstep
-        frames = np.arange(istart, istop, stepsize)
-        if not len(frames):
-            raise ValueError(
-                'No frames selected: istart={}, istop={}, stepsize={} '
-                'over a trajectory of {} step(s).'.format(
-                    istart, istop, stepsize, structures.nstep))
+        frames = self._select_frames(istart, istop, stepsize)
 
         # One-time detection: freeze topology from the first sampled frame.
         if static_bonds and bonds is not None and self._bonds is None:
@@ -1178,16 +1245,20 @@ class ADF(BondAnalyzer):
         n_centers = {t: 0 for t in species_triplets}
         frame_factor = 1.0 / float(len(frames))
 
+        periodic = self._periodicity(frames)
+
         # Reduce the cell only once when it does not change.  This used
         # to key off there being no stored cells at all, so a
         # fixed-cell trajectory still paid for a Minkowski reduction
         # per frame -- the expensive part, see MinimumImage.
         if fixed_cell:
-            mic = MinimumImage(structures.get_frame_cell(frames[0]))
+            mic = MinimumImage(structures.get_frame_cell(frames[0]),
+                               pbc=periodic)
 
         for frame in frames:
             if not fixed_cell:
-                mic = MinimumImage(structures.get_frame_cell(frame))
+                mic = MinimumImage(structures.get_frame_cell(frame),
+                                   pbc=periodic)
             pos = structures.get_frame_positions(frame)
             triplet_idx = (
                 fixed_triplet_idx if uniform
@@ -1279,11 +1350,6 @@ def pairs_with_other_species(structures, species):
 
     Every entry of *species* is paired with every distinct species
     present in *structures* that was not itself requested.
-
-    Deduplicating matters: both call sites used to iterate the per-atom
-    symbol list rather than the set of species, so a hundred-atom cell
-    produced a hundred identical copies of each pair, every one of them
-    computed from scratch.
 
     :param structures:
         :class:`~samos.structurelist.StructureList` to inspect.

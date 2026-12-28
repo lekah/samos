@@ -45,6 +45,8 @@ samos-vaf = "samos.cli:main_vaf"
 samos-vdos = "samos.cli:main_vdos"
 samos-rdf = "samos.cli:main_rdf"
 samos-adf = "samos.cli:main_adf"
+samos-density = "samos.cli:main_density"
+samos-convert = "samos.cli:main_convert"
 
 [project.urls]
 Homepage = "https://github.com/lekah/samos"

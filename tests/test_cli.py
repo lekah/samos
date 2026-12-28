@@ -230,7 +230,7 @@ class TestCommands(CLITestCase):
                       '-b', '20', '--species-pairs', 'Li-O', '-q',
                       '--write', self.out('rdf.csv')])
         self.assert_csv(self.out('rdf.csv'),
-                        'radius_A,rdf_Li_O,int_Li_O')
+                        'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
 
     def test_rdf_method_reaches_the_analyzer(self):
         """The two algorithms agree, so the same CSV must come out
@@ -378,7 +378,9 @@ class TestMixedStructures(CLITestCase):
         cli.main_rdf([self.mixed_path, '-r', '4', '-b', '20', '-q',
                       '--species-pairs', 'O-Si',
                       '--write', self.out('rdf.csv')])
-        self.assert_csv(self.out('rdf.csv'), 'radius_A,rdf_O_Si,int_O_Si')
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_O_Si,pairdens_O_Si_A-3,int_O_Si')
 
     def test_rdf_default_pairs_span_every_frame(self):
         # Al is in the last frame only and Si in the first two, so the
@@ -395,13 +397,17 @@ class TestMixedStructures(CLITestCase):
         cli.main_rdf([self.mixed_path, '-r', '4', '-b', '20', '-q',
                       '-i', '0:2', '--species-pairs', 'O-Si',
                       '--write', self.out('part.csv')])
-        self.assert_csv(self.out('part.csv'), 'radius_A,rdf_O_Si,int_O_Si')
+        self.assert_csv(
+            self.out('part.csv'),
+            'radius_A,rdf_O_Si,pairdens_O_Si_A-3,int_O_Si')
 
     def test_transform_species_works_on_a_mixed_file(self):
         cli.main_rdf([self.mixed_path, '-r', '4', '-b', '20', '-q',
                       '--transform-species', 'H',
                       '--write', self.out('all.csv')])
-        self.assert_csv(self.out('all.csv'), 'radius_A,rdf_H_H,int_H_H')
+        self.assert_csv(
+            self.out('all.csv'),
+            'radius_A,rdf_H_H,pairdens_H_H_A-3,int_H_H')
 
     def test_msd_refuses_a_mixed_file_with_a_reason(self):
         with self.assertRaises(ValueError) as ctx:
@@ -454,7 +460,9 @@ class TestMixedStructures(CLITestCase):
                           '--species-pairs', 'O-Si',
                           '--write', self.out('part.csv')])
         self.assertIn('frame 1', str(ctx.warning))
-        self.assert_csv(self.out('part.csv'), 'radius_A,rdf_O_Si,int_O_Si')
+        self.assert_csv(
+            self.out('part.csv'),
+            'radius_A,rdf_O_Si,pairdens_O_Si_A-3,int_O_Si')
 
     def test_msd_refuses_to_read_a_mixed_file_as_structures(self):
         with self.assertRaises(ValueError) as ctx:
@@ -519,7 +527,9 @@ class TestMixedLammpsDump(CLITestCase):
                       '--lammps-types', 'Li', 'O',
                       '--species-pairs', 'O-Li',
                       '--write', self.out('rdf.csv')])
-        self.assert_csv(self.out('rdf.csv'), 'radius_A,rdf_O_Li,int_O_Li')
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_O_Li,pairdens_O_Li_A-3,int_O_Li')
 
     def test_msd_refuses_a_mixed_dump_with_a_reason(self):
         with self.assertRaises(ValueError) as ctx:
@@ -539,7 +549,9 @@ class TestMixedLammpsDump(CLITestCase):
                       '--lammps-types', 'Li', 'O',
                       '--species-pairs', 'O-Li',
                       '--write', self.out('vel.csv')])
-        self.assert_csv(self.out('vel.csv'), 'radius_A,rdf_O_Li,int_O_Li')
+        self.assert_csv(
+            self.out('vel.csv'),
+            'radius_A,rdf_O_Li,pairdens_O_Li_A-3,int_O_Li')
 
     def test_index_slices_a_mixed_dump_that_carries_velocities(self):
         path = os.path.join(self.tmpdir, 'with-velocities.lammpstrj')
@@ -548,7 +560,9 @@ class TestMixedLammpsDump(CLITestCase):
                       '--lammps-types', 'Li', 'O',
                       '--species-pairs', 'O-Li',
                       '--write', self.out('part.csv')])
-        self.assert_csv(self.out('part.csv'), 'radius_A,rdf_O_Li,int_O_Li')
+        self.assert_csv(
+            self.out('part.csv'),
+            'radius_A,rdf_O_Li,pairdens_O_Li_A-3,int_O_Li')
 
     def test_msd_runs_on_the_frames_before_the_change(self):
         with self.assertWarns(UserWarning):
@@ -900,7 +914,9 @@ class TestSpeciesValidation(CLITestCase):
                           '--species-pairs', 'Li-Na', 'Li-O',
                           '--allow-missing-species',
                           '--write', self.out('rdf.csv')])
-        self.assert_csv(self.out('rdf.csv'), 'radius_A,rdf_Li_O,int_Li_O')
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
         self.assertIn('Li-Na', printed.getvalue())
 
     def test_the_check_runs_after_relabelling(self):
@@ -909,6 +925,173 @@ class TestSpeciesValidation(CLITestCase):
                       '--transform-species', 'X', '--species', 'X',
                       '--write', self.out('msd.csv')])
         self.assert_csv(self.out('msd.csv'), 't_fs,msd_X_A2')
+
+
+class TestDensityCommand(CLITestCase):
+    """samos-density, which the README promised an example of before it
+    had a command at all."""
+
+    def test_it_writes_an_xsf(self):
+        cli.main_density([self.traj_path, '--species', 'Li', '-q',
+                          '-o', self.out('density.xsf')])
+        with open(self.out('density.xsf')) as f:
+            head = f.read()
+        self.assertIn('CRYSTAL', head)
+        self.assertIn('DATAGRID_3D', head)
+
+    def test_the_default_is_every_atom(self):
+        cli.main_density([self.traj_path, '-q',
+                          '-o', self.out('all.xsf')])
+        self.assertTrue(os.path.exists(self.out('all.xsf')))
+
+    def test_one_species_at_a_time(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli.main_density([self.traj_path, '--species', 'Li', 'O', '-q',
+                              '-o', self.out('two.xsf')])
+
+    def test_the_suffix_is_added(self):
+        cli.main_density([self.traj_path, '-q', '-o', self.out('rho')])
+        self.assertTrue(os.path.exists(self.out('rho.xsf')))
+
+    def test_a_single_species_file_still_has_its_atoms(self):
+        """The mobile species is left out of the structure so the
+        density is not drawn on top of its own atoms, which for a
+        single-species file would leave the xsf with no atom at all."""
+        path = os.path.join(self.tmpdir, 'li.extxyz')
+        rng = np.random.default_rng(1)
+        ase_write(path, [Atoms('Li4', cell=np.eye(3) * 10, pbc=True,
+                               positions=rng.random((4, 3)) * 10)
+                         for _ in range(5)], format='extxyz')
+        cli.main_density([path, '-q', '--grid-spacing', '0.5',
+                          '-o', self.out('li.xsf')])
+        with open(self.out('li.xsf')) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[lines.index('PRIMCOORD') + 1].split()[0],
+                         '4')
+
+    def test_it_takes_no_plot_options(self):
+        """There is no plot to make: the output is a grid file."""
+        for flag in ('--plot', '--write'):
+            with _silence_argparse(), self.assertRaises(SystemExit):
+                cli._parser_density().parse_args([self.traj_path, flag])
+
+
+class TestConvertCommand(CLITestCase):
+    """samos-convert, which was reachable only as python -m
+    samos.io.lammps."""
+
+    def _dump(self):
+        path = os.path.join(self.tmpdir, 'traj.lammpstrj')
+        with open(path, 'w') as f:
+            for step in (0, 100):
+                f.write('ITEM: TIMESTEP\n{}\n'.format(step))
+                f.write('ITEM: NUMBER OF ATOMS\n2\n')
+                f.write('ITEM: BOX BOUNDS pp pp pp\n'
+                        '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+                f.write('ITEM: ATOMS id element xu yu zu\n'
+                        '1 Li 0.0 0.0 0.0\n'
+                        '2 O 1.0 1.0 1.0\n')
+        return path
+
+    def test_it_writes_a_trajectory(self):
+        out = self.out('converted.tar.gz')
+        self.assertIsNone(cli.main_convert(
+            [self._dump(), '-o', out, '--timestep', '1', '-q']))
+        from samos.trajectory import Trajectory
+        traj = Trajectory.load_file(out)
+        self.assertEqual(traj.get_positions().shape, (2, 2, 3))
+
+    def test_its_help_names_the_command(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), \
+                self.assertRaises(SystemExit):
+            cli.main_convert(['--help'])
+        self.assertIn('samos-convert', stdout.getvalue())
+
+
+class TestReadmeExamples(CLITestCase):
+    """The README used to name two example directories that do not
+    exist, one of them in the line telling a new user what to run."""
+
+    def _readme(self):
+        path = os.path.join(os.path.dirname(__file__), '..', 'README.md')
+        with open(path) as f:
+            return f.read()
+
+    def test_every_example_it_names_exists(self):
+        import re
+        root = os.path.join(os.path.dirname(__file__), '..')
+        named = set(re.findall(r'ex\d+-[A-Za-z0-9-]+', self._readme()))
+        self.assertTrue(named)
+        for name in sorted(named):
+            self.assertTrue(
+                os.path.isdir(os.path.join(root, 'examples', name)),
+                'examples/{} is named in the README and does not '
+                'exist'.format(name))
+
+    def test_every_command_it_names_is_installed(self):
+        import re
+        named = set(re.findall(r'samos-([a-z]+)', self._readme()))
+        self.assertTrue(named)
+        self.assertEqual(named - set(cli.MAINS), set())
+
+
+class TestIsolatedRdfOutput(CLITestCase):
+    """A molecule has no volume, so RDF.run reports the pair density
+    and no g(r).  The CSV and the plot have to follow it there."""
+
+    def setUp(self):
+        super().setUp()
+        self.mol_path = os.path.join(self.tmpdir, 'water.extxyz')
+        rng = np.random.default_rng(1)
+        images = []
+        for _ in range(5):
+            atoms = Atoms('H2O', pbc=False)
+            atoms.set_positions(np.array([
+                [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0], [0.0, 0.0, 0.0]])
+                + rng.normal(scale=0.02, size=(3, 3)))
+            images.append(atoms)
+        ase_write(self.mol_path, images, format='extxyz')
+
+    def test_the_csv_holds_the_pair_density(self):
+        cli.main_rdf([self.mol_path, '-r', '2', '-b', '20',
+                      '--species-pairs', 'H-O', '-q',
+                      '--write', self.out('mol.csv')])
+        self.assert_csv(self.out('mol.csv'),
+                        'radius_A,pairdens_H_O_A-3,int_H_O')
+
+    def test_it_says_there_is_no_g_of_r(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main_rdf([self.mol_path, '-r', '2', '-b', '20',
+                          '--species-pairs', 'H-O',
+                          '--write', self.out('mol.csv')])
+        self.assertIn('no g(r)', out.getvalue())
+
+    def test_quiet_says_nothing(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main_rdf([self.mol_path, '-r', '2', '-b', '20',
+                          '--species-pairs', 'H-O', '-q',
+                          '--write', self.out('mol.csv')])
+        self.assertEqual(out.getvalue(), '')
+
+    def test_it_plots(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main_rdf([self.mol_path, '-r', '2', '-b', '20',
+                          '--species-pairs', 'H-O', '-q',
+                          '--savefig', self.out('mol.png')])
+        self.assertGreater(os.path.getsize(self.out('mol.png')), 0)
+        self.assertNotIn('not calculated', out.getvalue())
+
+    def test_a_periodic_run_writes_both(self):
+        cli.main_rdf([self.traj_path, '-r', '4', '-b', '20',
+                      '--species-pairs', 'Li-O', '-q',
+                      '--write', self.out('rdf.csv')])
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
 
 
 if __name__ == '__main__':

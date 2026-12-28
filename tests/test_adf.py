@@ -127,6 +127,172 @@ class TestMinimumImage(unittest.TestCase):
                 err_msg='cell {}'.format(cell.tolist()))
 
 
+class TestMinimumImageWithoutACell(unittest.TestCase):
+    """
+    An isolated molecule has no cell to find images in.  Building one
+    on a zero cell used to end in LinAlgError: Singular matrix from the
+    inverse that the wrap needs.
+    """
+
+    def _free(self):
+        return MinimumImage()
+
+    def test_vectors_pass_through(self):
+        diff = [[9.0, 0.0, 0.0], [-30.0, 2.0, 1.0]]
+        np.testing.assert_allclose(self._free().vectors(diff), diff)
+
+    def test_distances_are_plain_norms(self):
+        rng = np.random.default_rng(8)
+        diff = (rng.random((100, 3)) - 0.5) * 40.0
+        np.testing.assert_allclose(self._free().distances(diff),
+                                   np.linalg.norm(diff, axis=1))
+
+    def test_there_is_no_radius_limit(self):
+        self.assertEqual(self._free().max_radius, np.inf)
+
+    def test_a_zero_cell_is_isolated(self):
+        mic = MinimumImage(np.zeros((3, 3)))
+        np.testing.assert_allclose(mic.vectors([[9.0, 0.0, 0.0]]),
+                                   [[9.0, 0.0, 0.0]])
+
+    def test_a_flat_cell_is_isolated(self):
+        """Two lattice vectors spanning the same plane as the third."""
+        cell = np.array([[10., 0., 0.], [0., 10., 0.], [10., 10., 0.]])
+        self.assertEqual(MinimumImage(cell).max_radius, np.inf)
+
+    def test_a_padded_box_is_isolated_when_pbc_says_so(self):
+        """A molecule in a box of vacuum: the cell is a real one and
+        there are no periodic images to find in it."""
+        mic = MinimumImage(np.eye(3) * 10.0, pbc=False)
+        np.testing.assert_allclose(mic.vectors([[9.0, 0.0, 0.0]]),
+                                   [[9.0, 0.0, 0.0]])
+
+    def test_a_cell_alone_still_means_periodic(self):
+        mic = MinimumImage(np.eye(3) * 10.0)
+        np.testing.assert_allclose(mic.vectors([[9.0, 0.0, 0.0]]),
+                                   [[-1.0, 0.0, 0.0]])
+
+    def test_pbc_true_needs_a_cell(self):
+        for cell in (None, np.zeros((3, 3))):
+            with self.assertRaises(ValueError) as ctx:
+                MinimumImage(cell, pbc=True)
+            self.assertIn('periodic', str(ctx.exception))
+
+    def test_partial_pbc_is_refused(self):
+        for pbc in ([True, True, False], [False, False, True]):
+            with self.assertRaises(ValueError) as ctx:
+                MinimumImage(np.eye(3) * 10.0, pbc=pbc)
+            self.assertIn('direction', str(ctx.exception))
+
+    def test_the_adf_runs_on_a_molecule(self):
+        """End to end on an extxyz with no Lattice entry, which is
+        where the LinAlgError came from."""
+        from samos.structurelist import StructureList
+        water = np.array([[0.0, 0.0, 0.0],
+                          [0.96, 0.0, 0.0],
+                          [-0.24, 0.93, 0.0]])
+        structures = StructureList.from_frames(
+            [water, water + 0.01], [['O', 'H', 'H']] * 2,
+            np.zeros((2, 3, 3)), pbc=False)
+        res = ADF(structures=structures, verbosity=0).run(
+            bonds={'O-H': (0.5, 1.5)}, nbins=180,
+            species_triplets=[('H', 'O', 'H')])
+        hist = res.get_array('adf_H_O_H')
+        angles = res.get_array('angles_H_O_H')
+        self.assertGreater(hist.sum(), 0.0)
+        self.assertAlmostEqual(angles[hist.argmax()], 104.5, delta=2.0)
+
+    def test_pbc_may_be_given_per_direction(self):
+        mic = MinimumImage(np.eye(3) * 10.0, pbc=[True, True, True])
+        np.testing.assert_allclose(mic.vectors([[9.0, 0.0, 0.0]]),
+                                   [[-1.0, 0.0, 0.0]])
+
+
+class TestADFWithoutPeriodicity(unittest.TestCase):
+    """
+    A molecule in a box of vacuum has no periodic images.  The ADF and
+    the bond detection used to reduce the cell whatever pbc said, so a
+    padded box was measured across its own boundary.
+    """
+
+    # O-H is 1.6 A, outside the 1.5 A cutoff, but only 0.8 A to the
+    # image across a 2.4 A box.
+    MOL = np.array([[0.0, 0.0, 0.0],
+                    [1.6, 0.0, 0.0],
+                    [-0.24, 0.93, 0.0]])
+    BONDS = {'O-H': (0.5, 1.5)}
+
+    def _structures(self, cell, pbc, nframes=2):
+        from samos.structurelist import StructureList
+        return StructureList.from_frames(
+            [self.MOL + 0.01 * i for i in range(nframes)],
+            [['O', 'H', 'H']] * nframes,
+            np.array([cell] * nframes), pbc=pbc)
+
+    def _adf(self, cell, pbc):
+        res = ADF(structures=self._structures(cell, pbc),
+                  verbosity=0).run(
+            bonds=self.BONDS, nbins=180,
+            species_triplets=[('H', 'O', 'H')])
+        return float(res.get_array('adf_H_O_H').sum())
+
+    def test_a_padded_box_matches_no_cell_at_all(self):
+        self.assertEqual(self._adf(np.eye(3) * 2.4, False),
+                         self._adf(np.zeros((3, 3)), False))
+
+    def test_the_images_are_there_when_pbc_says_so(self):
+        self.assertEqual(self._adf(np.eye(3) * 2.4, False), 0.0)
+        self.assertEqual(self._adf(np.eye(3) * 2.4, True), 1.0)
+
+    def test_the_radius_guard_is_quiet_without_images(self):
+        with warnings.catch_warnings(record=True) as caught:
+            _only_user_warnings()
+            self._adf(np.eye(3) * 2.4, False)
+        self.assertEqual([str(w.message) for w in caught], [])
+
+    def test_bond_detection_follows_pbc(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            free = ADF(
+                structures=self._structures(np.eye(3) * 2.4, False)
+            ).get_bonds(cutoffs=self.BONDS, frame=0)
+            periodic = ADF(
+                structures=self._structures(np.eye(3) * 2.4, True)
+            ).get_bonds(cutoffs=self.BONDS, frame=0)
+        self.assertEqual(len(free), 1)
+        self.assertEqual(len(periodic), 2)
+
+    def test_frames_must_agree_on_pbc(self):
+        structures = self._structures(np.eye(3) * 2.4,
+                                     [[True] * 3, [False] * 3])
+        with self.assertRaises(ValueError) as ctx:
+            ADF(structures=structures, verbosity=0).run(
+                bonds=self.BONDS, nbins=180,
+                species_triplets=[('H', 'O', 'H')])
+        self.assertIn('boundary conditions', str(ctx.exception))
+
+    def test_istop_past_the_end_is_refused(self):
+        """It used to index past the last frame and die inside
+        StructureList."""
+        structures = self._structures(np.eye(3) * 10.0, True)
+        with self.assertRaises(ValueError) as ctx:
+            ADF(structures=structures, verbosity=0).run(
+                bonds=self.BONDS, istop=50,
+                species_triplets=[('H', 'O', 'H')])
+        self.assertIn('Istop', str(ctx.exception))
+
+    def test_it_says_the_system_is_isolated(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ADF(structures=self._structures(np.eye(3) * 2.4, False),
+                verbosity=1).run(
+                bonds=self.BONDS, nbins=180,
+                species_triplets=[('H', 'O', 'H')])
+        self.assertIn('isolated', out.getvalue())
+
+
 class TestSetBonds(unittest.TestCase):
 
     def test_canonical_ordering(self):
@@ -322,6 +488,63 @@ class TestLoadBondsLammps(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # ADF
 # ---------------------------------------------------------------------------
+
+class TestBondDetectionAgainstBruteForce(unittest.TestCase):
+    """
+    The detection is a tree query over the species pairs.  This is the
+    same thing written out: every pair, every cutoff, in Python.
+    """
+
+    CELLS = {
+        'ortho': np.diag([9.0, 10.0, 11.0]),
+        'skew': np.array([[9.0, 0.0, 0.0],
+                          [4.5, 8.0, 0.0],
+                          [1.0, 2.0, 9.5]]),
+    }
+    CUTOFFS = {'Si-O': (0.0, 2.4), 'O-O': (0.0, 2.2), 'Si-Si': (0.0, 2.6)}
+    TYPES = ['Si'] * 20 + ['O'] * 40
+
+    def _positions(self, cell):
+        rng = np.random.default_rng(7)
+        return rng.random((len(self.TYPES), 3)) @ cell
+
+    def _brute_force(self, positions, cell, pbc):
+        mic = MinimumImage(cell, pbc=pbc)
+        types = np.array(self.TYPES)
+        bonds = set()
+        for key, (r_min, r_max) in self.CUTOFFS.items():
+            sp1, sp2 = key.split('-')
+            for i in np.where(types == sp1)[0]:
+                for j in np.where(types == sp2)[0]:
+                    if i == j:
+                        continue
+                    d = mic.distances([positions[j] - positions[i]])[0]
+                    if r_min <= d <= r_max:
+                        bonds.add((min(i, j), max(i, j)))
+        return np.array(sorted(bonds), dtype=int)
+
+    def test_every_cell_and_boundary(self):
+        from samos.structurelist import StructureList
+        for name, cell in self.CELLS.items():
+            positions = self._positions(cell)
+            for pbc in (True, False):
+                with self.subTest(cell=name, pbc=pbc):
+                    structures = StructureList.from_frames(
+                        [positions], [self.TYPES], np.array([cell]),
+                        pbc=pbc)
+                    found = ADF(structures=structures).get_bonds(
+                        cutoffs=self.CUTOFFS, frame=0)
+                    np.testing.assert_array_equal(
+                        found,
+                        self._brute_force(positions, cell, pbc))
+
+    def test_there_is_something_to_compare(self):
+        """A cutoff set that found nothing would pass the above."""
+        positions = self._positions(self.CELLS['ortho'])
+        self.assertGreater(
+            len(self._brute_force(positions, self.CELLS['ortho'], True)),
+            50)
+
 
 class TestADFInputValidation(unittest.TestCase):
 
@@ -611,6 +834,60 @@ class TestPlotRDFColors(unittest.TestCase):
                            plot_params={'color': 'red'})
         rdf_line, int_line = handles
         self.assertEqual(int_line.get_color(), rdf_line.get_color())
+
+
+class TestPlotRDFWithoutGOfR(unittest.TestCase):
+    """An isolated system has no volume, so RDF.run reports only the
+    pair density.  plot_rdf used to skip every pair and draw nothing."""
+
+    def _result(self, rdf=True, pairdens=True):
+        import numpy as np
+        from samos.utils.attributed_array import AttributedArray
+        res = AttributedArray()
+        res.set_attr('species_pairs', [('H', 'O')])
+        if rdf:
+            res.set_array('rdf_H_O', np.linspace(0., 2., 10))
+        if pairdens:
+            res.set_array('pairdens_H_O', np.linspace(0., 0.5, 10))
+        res.set_array('int_H_O', np.linspace(0., 5., 10))
+        res.set_array('radii_H_O', np.linspace(0., 5., 10))
+        return res
+
+    def _axes(self):
+        import matplotlib
+        matplotlib.use('Agg')
+        from matplotlib import pyplot as plt
+        fig = plt.figure()
+        self.addCleanup(plt.close, fig)
+        return fig.add_subplot(1, 1, 1)
+
+    def test_the_pair_density_is_plotted(self):
+        from samos.plotting.plot_rdf import plot_rdf
+        ax = self._axes()
+        handles = plot_rdf(self._result(rdf=False), ax=ax)
+        line = handles[0]
+        self.assertAlmostEqual(max(line.get_ydata()), 0.5)
+        self.assertIn('rho', ax.get_ylabel())
+
+    def test_g_of_r_wins_where_there_is_one(self):
+        from samos.plotting.plot_rdf import plot_rdf
+        ax = self._axes()
+        handles = plot_rdf(self._result(), ax=ax)
+        self.assertAlmostEqual(max(handles[0].get_ydata()), 2.0)
+        self.assertEqual(ax.get_ylabel(), r'$g(r)$')
+
+    def test_the_label_names_the_pair_density(self):
+        from samos.plotting.plot_rdf import plot_rdf
+        handles = plot_rdf(self._result(rdf=False), ax=self._axes(),
+                           plot_params={'labelspec': 'mol'})
+        self.assertIn(r'\rho(r)', handles[0].get_label())
+
+    def test_a_pair_with_neither_is_skipped(self):
+        from samos.plotting.plot_rdf import plot_rdf
+        res = self._result(rdf=False)
+        res.set_attr('species_pairs', [('H', 'O'), ('O', 'O')])
+        handles = plot_rdf(res, ax=self._axes())
+        self.assertEqual(len(handles), 2)
 
 
 class TestRDFValidationAndAttributes(unittest.TestCase):

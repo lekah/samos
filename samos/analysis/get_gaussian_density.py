@@ -120,7 +120,8 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
     :param indices_exclude_from_plot:
         The atom indices not written to the xsf file, 1-based.
         Defaults to indices_i_care, so that the mobile species is not
-        drawn on top of its own density.
+        drawn on top of its own density, or to none of them where that
+        is every atom.
     :param int verbosity: 0 silences the progress printing.
     """
     cell = trajectory.cell
@@ -158,7 +159,11 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
         print('Box is  {} x {} x {}'.format(a, b, c))
         print('Writing xsf file to', format(outputfile))
     if indices_exclude_from_plot is None:
-        indices_exclude_from_plot = indices_i_care
+        # Leaving out the species being accumulated would empty the
+        # structure of a single-species system, and an xsf file with
+        # no atom in it is one some viewers refuse.
+        indices_exclude_from_plot = (
+            [] if len(indices_i_care) == nat else indices_i_care)
     if verbosity > 0:
         print(
             '(get_gaussian_density) We do not show these atoms in the '

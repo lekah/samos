@@ -1126,5 +1126,54 @@ class TestWrappedPositions(unittest.TestCase):
         traj.set_positions_wrapped(False)
         self.assertTrue(self._analyzer(traj).get_msd(
             t_end_fit=20, t_unit='dt').get_arraynames())
+class TestAtomIndices(unittest.TestCase):
+    """
+    ``atom_indices`` used to be matched against the Fortran-indexed
+    selection, so it was 1-based while the rest of the API is 0-based:
+    index 0 selected nothing and index 4 selected atom 3.
+    """
+
+    def _trajectory(self, nstep=400, seed=7):
+        rng = np.random.default_rng(seed)
+        steps = rng.normal(0., 1., (nstep, 4, 3)) * 0.02
+        # Atom 0 is the only mobile Li.
+        steps[:, 0, :] *= 20.
+        return Trajectory(atoms=Atoms('Li4'), timestep=1.,
+                          positions=np.cumsum(steps, axis=0))
+
+    def _analyzer(self, traj=None):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        return DynamicsAnalyzer(
+            trajectories=[traj if traj is not None else self._trajectory()],
+            verbosity=0)
+
+    def _diffusion(self, **kwargs):
+        msd = self._analyzer().get_msd(
+            t_end_fit=100, t_unit='dt', nr_of_blocks=4, **kwargs)
+        return msd.get_attr('Li')['diffusion_mean_cm2_s']
+
+    def test_zero_selects_the_first_atom(self):
+        fast = self._diffusion(atom_indices=[0])
+        slow = self._diffusion(atom_indices=[1, 2, 3])
+        self.assertTrue(np.isfinite(fast))
+        self.assertGreater(fast, 10 * slow)
+
+    def test_the_atom_count_is_out_of_range(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._diffusion(atom_indices=[4])
+        self.assertIn('atom_indices', str(ctx.exception))
+        self.assertIn('Li', str(ctx.exception))
+
+    def test_an_index_of_another_species_is_refused(self):
+        rng = np.random.default_rng(5)
+        traj = Trajectory(atoms=Atoms('Li2O2'), timestep=1.,
+                          positions=rng.random((200, 4, 3)))
+        with self.assertRaises(ValueError) as ctx:
+            self._analyzer(traj).get_msd(
+                t_end_fit=50, t_unit='dt', atom_indices=[2, 3],
+                species_of_interest=['Li'])
+        self.assertIn('atom_indices', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

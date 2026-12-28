@@ -199,6 +199,34 @@ def _com_array(trajectory, atomic_species, array, kernel):
     return kernel(array, masses, factors), [1], prefactor
 
 
+def _narrow_to_atom_indices(indices_of_interest, atom_indices,
+                            atomic_species, itraj):
+    """
+    The selection of one species narrowed to the atoms the caller
+    asked for.
+
+    :param indices_of_interest: 1-based indices of the species, as the
+        Fortran kernels take them.
+    :param atom_indices: 0-based atom indices, as the rest of the API
+        uses them.
+    :returns: The 1-based indices that are in *atom_indices*.
+    :raises ValueError: If none of them is.
+    """
+    wanted = set(atom_indices)
+    narrowed = [i for i in indices_of_interest if i - 1 in wanted]
+    if not narrowed:
+        shown = [str(i - 1) for i in indices_of_interest[:10]]
+        if len(indices_of_interest) > 10:
+            shown.append('...')
+        raise ValueError(
+            'atom_indices names none of the {} atom(s) of {} in '
+            'trajectory {}. The indices are 0-based; this species '
+            'holds {}.'.format(
+                len(indices_of_interest), atomic_species, itraj,
+                ', '.join(shown)))
+    return narrowed
+
+
 def _resolve_precision(trajectories, kernel, precision):
     """
     The dtype one analysis runs at, from what was asked for and what
@@ -640,10 +668,11 @@ class DynamicsAnalyzer:
             Compute the (3,3) MSD tensor by calculating each Cartesian
             component independently (default False).
         :param list atom_indices:
-            Subset of atom indices to include.  The intersection with
-            *species_of_interest* is used, so this narrows the selection.
-            Ignored when *do_com* is set, which leaves no individual
-            atoms to select from.
+            Subset of atom indices to include, counted from zero.  The
+            intersection with *species_of_interest* is used, so this
+            narrows the selection and raises if it leaves a species
+            with no atom.  Ignored when *do_com* is set, which leaves
+            no individual atoms to select from.
         :param str t_unit:
             Time unit for all time arguments
             (``'fs'``, ``'ps'``, or ``'dt'``; default ``'ps'``).
@@ -765,9 +794,9 @@ class DynamicsAnalyzer:
                     # replaced the atoms by a single pseudo-atom, so
                     # there is nothing left for atom_indices to select.
                     if atom_indices is not None:
-                        indices_of_interest = [
-                            i for i in indices_of_interest
-                            if i in atom_indices]
+                        indices_of_interest = _narrow_to_atom_indices(
+                            indices_of_interest, atom_indices,
+                            atomic_species, itraj)
                 # Cast here rather than on the stored array: the
                 # trajectory keeps the precision it was read at.
                 positions = np.asarray(positions, dtype=p.dtype)

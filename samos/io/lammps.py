@@ -417,7 +417,7 @@ def _symbols_from_masses(mass_types, quiet):
 
 def _make_symbol_source(nat, types=None, element_idx=None, type_idx=None,
                         elements=None, elements_file=None, mass_types=None,
-                        quiet=False):
+                        quiet=False, filename=''):
     """
     Build the function that names the atoms of one frame.
 
@@ -460,7 +460,16 @@ def _make_symbol_source(nat, types=None, element_idx=None, type_idx=None,
             type_idx, np.array(symbols, dtype=str), quiet,
             also_print='symbols: {}'.format(', '.join(symbols)))
 
-    # last resort, setting everything to Hydrogen
+    if type_idx is None:
+        advice = ('Pass --lammps-elements with one symbol per atom in '
+                  'atom-id order, or a formula.')
+    else:
+        advice = ('Pass --lammps-types with one symbol per LAMMPS type '
+                  'in type order, or --mass-types with the input file '
+                  'holding the Masses block.')
+    warn('no element information for {}, so every atom is read as '
+         'hydrogen. {}'.format(filename, advice))
+
     def symbols_for(body, sorting_key):
         return np.full(len(body), 'H', dtype=str)
     return symbols_for
@@ -832,7 +841,7 @@ def read_lammps_dump(filename, elements=None,
             nat_must, types=types, element_idx=element_idx,
             type_idx=type_idx, elements=elements,
             elements_file=elements_file, mass_types=mass_types,
-            quiet=quiet)
+            quiet=quiet, filename=filename)
 
     positions = []
     timesteps = []
@@ -1041,7 +1050,9 @@ def _build_parser():
     """
     from argparse import ArgumentParser
     parser = ArgumentParser(
-        """Reads lammps input and returns/saves a Trajectory instance""")
+        prog='samos-convert',
+        description='Read a LAMMPS dump and write it as a samos '
+                    'trajectory or an extxyz file.')
     parser.add_argument('filename',
                         help='The filename/path of the lammps trajectory')
     parser.add_argument('-o', '--outfile',

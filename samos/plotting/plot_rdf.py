@@ -8,6 +8,30 @@ from matplotlib import pyplot as plt
 from copy import deepcopy
 
 
+_QUANTITIES = {
+    'rdf': dict(key='rdf', name='RDF', symbol='g(r)', ylabel=r'$g(r)$'),
+    'pairdens': dict(
+        key='pairdens', name='pair density', symbol=r'\rho(r)',
+        ylabel=r'$\rho(r)$ $\left(\mathrm{\AA}^{-3}\right)$'),
+}
+
+
+def _quantity(rdf_res, species_pairs):
+    """
+    The entry in :data:`_QUANTITIES` of what to draw.
+
+    An isolated system has no volume, so
+    :meth:`~samos.analysis.rdf.RDF.run` reports the pair density and no
+    g(r).  One choice is made for the whole figure, so the axis label
+    and the lines cannot name different quantities.
+    """
+    names = rdf_res.get_arraynames()
+    for spec1, spec2 in species_pairs:
+        if 'rdf_{}_{}'.format(spec1, spec2) in names:
+            return _QUANTITIES['rdf']
+    return _QUANTITIES['pairdens']
+
+
 def plot_rdf(
         rdf_res,
         ax=None, ax2=None,  # no_legend=False, species_of_interest=None,
@@ -26,15 +50,17 @@ def plot_rdf(
         ax2 = ax.twinx()
 
     attrs = rdf_res.get_attrs()
+    quantity = _quantity(rdf_res, attrs['species_pairs'])
 
     handles = []
     for spec1, spec2 in attrs['species_pairs']:
         try:
-            rdf = rdf_res.get_array('rdf_{}_{}'.format(spec1, spec2))
+            values = rdf_res.get_array('{}_{}_{}'.format(
+                quantity['key'], spec1, spec2))
         except KeyError:
             print(
-                'Warning: RDF for {}-{} was not calculated, skipping'
-                ''.format(spec1, spec2))
+                'Warning: {} for {}-{} was not calculated, skipping'
+                ''.format(quantity['name'], spec1, spec2))
             continue
         integral = rdf_res.get_array('int_{}_{}'.format(spec1, spec2))
         radii = rdf_res.get_array('radii_{}_{}'.format(spec1, spec2))
@@ -49,13 +75,13 @@ def plot_rdf(
         if 'label' not in plot_params_ and not no_label:
             if 'labelspec' in plot_params_:
                 labelspec = plot_params_.pop('labelspec')
-                plot_params_['label'] = r'$g(r)_{{{}-{}}}$ {}'.format(
-                    spec1, spec2, labelspec)
+                plot_params_['label'] = r'${}_{{{}-{}}}$ {}'.format(
+                    quantity['symbol'], spec1, spec2, labelspec)
             else:
                 plot_params_['label'] = r'{}-{}'.format(spec1, spec2)
         if 'label' not in plot_params2_ and not no_label:
             plot_params2_['label'] = r'$\int g(r)$ {} {}'.format(spec1, spec2)
-        l, = ax.plot(radii, rdf, **plot_params_)
+        l, = ax.plot(radii, values, **plot_params_)
         handles.append(l)
         if 'color' in plot_params2_:
             pass
@@ -69,7 +95,7 @@ def plot_rdf(
             handles.append(l2)
 
     ax.set_xlabel(r'$r$ $\left(\mathrm{\AA}\right)$')
-    ax.set_ylabel(r'$g(r)$')
+    ax.set_ylabel(quantity['ylabel'])
     ax.legend(loc=2, handlelength=1.0)
     if not (no_int):
         ax2.set_ylabel(r'$\int \rho(r) \mathrm{d}r$')

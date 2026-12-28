@@ -31,8 +31,10 @@ from samos.trajectory import Trajectory
 from samos.io.lammps import (
     CHANGING_ATOMS_POLICIES,
     ChangingAtomsInDump,
+    main as convert_lammps_dump,
     read_lammps_dump,
 )
+from samos.analysis.get_gaussian_density import get_gaussian_density
 from samos.analysis.dynamics import DynamicsAnalyzer
 from samos.utils.precision import PRECISIONS, parse_precision
 from samos.analysis.rdf import RDF, ADF, pairs_with_other_species
@@ -672,9 +674,11 @@ def run_rdf(traj, stepsize=1, species=None, species_pairs=None,
     :param str savefig:
         File path to save the plot. Mutually exclusive with *plot*.
     :param str write:
-        If given, write the RDF and integral for each species pair to
-        this CSV file. Columns: ``radius_A``, then
-        ``rdf_{A}_{B}`` and ``int_{A}_{B}`` for each pair.
+        If given, write the RDF, the pair density and the integral for
+        each species pair to this CSV file. Columns: ``radius_A``, then
+        ``rdf_{A}_{B}``, ``pairdens_{A}_{B}_A-3`` and ``int_{A}_{B}``
+        for each pair.  An isolated system has no volume, so there is
+        no ``rdf_`` column and the message says so.
     :param int verbosity: 0 silences the analyzer's progress printing.
     """
     if species_pairs is not None and species is not None:
@@ -695,6 +699,7 @@ def run_rdf(traj, stepsize=1, species=None, species_pairs=None,
 
     if write:
         computed_pairs = res.get_attr('species_pairs')
+        names = res.get_arraynames()
         # All pairs share the same radii array; use the first pair's
         # radii as the x column.
         s1, s2 = computed_pairs[0]
@@ -702,10 +707,19 @@ def run_rdf(traj, stepsize=1, species=None, species_pairs=None,
         y_cols, y_labels = [], []
         for sp1, sp2 in computed_pairs:
             key = '{}_{}'.format(sp1, sp2)
-            y_cols.append(res.get_array('rdf_{}'.format(key)))
-            y_labels.append('rdf_{}'.format(key))
-            y_cols.append(res.get_array('int_{}'.format(key)))
-            y_labels.append('int_{}'.format(key))
+            for name, label in (('rdf_{}'.format(key),
+                                 'rdf_{}'.format(key)),
+                                ('pairdens_{}'.format(key),
+                                 'pairdens_{}_A-3'.format(key)),
+                                ('int_{}'.format(key),
+                                 'int_{}'.format(key))):
+                if name in names:
+                    y_cols.append(res.get_array(name))
+                    y_labels.append(label)
+        if verbosity > 0 and not res.get_attr('periodic'):
+            print('no g(r): the frames are isolated, so there is no '
+                  'volume to normalise by. The CSV holds the pair '
+                  'density in A^-3.')
         _write_csv(write, x_col=x, x_label='radius_A',
                    y_cols=y_cols, y_labels=y_labels)
 
@@ -843,6 +857,35 @@ def run_adf(traj, stepsize=1, centers=None, species_triplets=None,
     return res
 
 
+def run_density(traj, species=None, outfile='density.xsf', sigma=0.3,
+                n_sigma=3.0, grid_spacing=0.1, stepsize=1, verbosity=1):
+    """
+    Write the gaussian-broadened probability density of one species to
+    an xsf file.
+
+    :param traj: A pre-loaded :class:`~samos.trajectory.Trajectory`.
+    :param list species:
+        The one species to accumulate the density of, as a list of one
+        symbol.  None takes every atom.
+    :param str outfile: The xsf file to write.
+    :param float sigma: Gaussian broadening in Angstrom.
+    :param float n_sigma: Multiple of *sigma* the broadening is cut at.
+    :param float grid_spacing: Grid spacing in Angstrom.
+    :param int stepsize: Step size over trajectory frames.
+    :param int verbosity: 0 silences the progress printing.
+    :raises ValueError: If more than one species is named.
+    """
+    if species is not None and len(species) != 1:
+        raise ValueError(
+            'samos-density writes one grid, so --species takes one '
+            'symbol; got {}. Run it once per species.'.format(
+                ', '.join(species)))
+    return get_gaussian_density(
+        traj, element=species[0] if species else None,
+        outputfile=outfile, sigma=sigma, n_sigma=n_sigma,
+        density=grid_spacing, stepsize=stepsize, verbosity=verbosity)
+
+
 # Sub-command name -> one-line summary, used by the samos dispatcher.
 COMMAND_SUMMARIES = (
     ('msd', 'Mean-square displacement and the diffusion coefficient.'),
@@ -850,6 +893,9 @@ COMMAND_SUMMARIES = (
     ('vdos', 'Vibrational density of states (Welch periodogram).'),
     ('rdf', 'Radial distribution function and its running integral.'),
     ('adf', 'Angular distribution function over bond triplets.'),
+    ('density', 'Gaussian-broadened probability density, as an xsf '
+                'file.'),
+    ('convert', 'Read a LAMMPS dump and write it as a trajectory.'),
 )
 
 
@@ -923,9 +969,6 @@ def _frames_parser():
         '--species', nargs='+', metavar='SYMBOL',
         help='Chemical symbols to analyse (default: all species).')
     p.add_argument(
-        '--write', metavar='FILE',
-        help='Write results to FILE as CSV (one column per species).')
-    p.add_argument(
         '--allow-missing-species', action='store_true',
         dest='allow_missing_species',
         help='Do not stop at a species named here that the file does '
@@ -956,6 +999,21 @@ def _frames_parser():
         help='Silence the progress output of the reader and the '
              'analyzer.')
 
+    return p
+
+
+def _output_parser():
+    """
+    Build the parent parser for the plot and the CSV, which every
+    command that produces a curve accepts.  ``samos-density`` writes a
+    grid file and takes none of them.
+
+    :returns: :class:`argparse.ArgumentParser` to be used as a parent.
+    """
+    p = ArgumentParser(add_help=False)
+    p.add_argument(
+        '--write', metavar='FILE',
+        help='Write results to FILE as CSV (one column per species).')
     plot_group = p.add_mutually_exclusive_group()
     plot_group.add_argument(
         '--plot', action='store_true', help='Show the plot interactively.')
@@ -1039,7 +1097,8 @@ def _block_parser():
     return p
 
 
-def _make_parser(command, description, blocks=True, trajectory=True):
+def _make_parser(command, description, blocks=True, trajectory=True,
+                 outputs=True):
     """
     Build the parser for one command, with the shared parents attached.
 
@@ -1050,6 +1109,8 @@ def _make_parser(command, description, blocks=True, trajectory=True):
         Whether the command needs frames that all hold the same atoms.
         False adds no :func:`_traj_parser` options and lets the command
         read a set of unrelated structures.
+    :param bool outputs:
+        Whether the command plots a curve and writes a CSV of it.
     :returns: :class:`argparse.ArgumentParser`
     """
     parents = [_frames_parser()]
@@ -1057,6 +1118,8 @@ def _make_parser(command, description, blocks=True, trajectory=True):
         parents.append(_traj_parser())
     if blocks:
         parents.append(_block_parser())
+    if outputs:
+        parents.append(_output_parser())
     return ArgumentParser(prog='samos-{}'.format(command),
                           description=description, parents=parents)
 
@@ -1211,6 +1274,39 @@ def _parser_adf():
         help='Explicit triplets to compute, center in the middle, '
              'separated by dashes (e.g. O-Si-O O-Al-O).  '
              'Mutually exclusive with --centers.')
+    return p
+
+
+def _parser_density():
+    # outputs=False: the result is a grid written to an xsf file, so
+    # there is no curve to plot and no CSV to write.  trajectory=False:
+    # a density needs no timestep, no derived velocities and no
+    # recentering, but it does need every frame to hold the same atoms,
+    # which _prepare_frames is told below.
+    p = _make_parser(
+        'density',
+        'Calculate the gaussian-broadened probability density of a '
+        'species and write it as an xsf file.',
+        blocks=False, trajectory=False, outputs=False)
+    _add_stepsize(p)
+    p.add_argument(
+        '-o', '--outfile', default='density.xsf', metavar='FILE',
+        help='The xsf file to write (default: density.xsf). ".xsf" is '
+             'appended when missing.')
+    p.add_argument(
+        '--sigma', type=float, default=0.3, metavar='A',
+        help='Gaussian broadening of each atom in Angstrom '
+             '(default: 0.3).')
+    p.add_argument(
+        '--n-sigma', type=float, default=3.0, metavar='N',
+        dest='n_sigma',
+        help='Multiple of --sigma at which the broadening is cut off '
+             '(default: 3.0).')
+    p.add_argument(
+        '--grid-spacing', type=float, default=0.1, metavar='A',
+        dest='grid_spacing',
+        help='Grid spacing in Angstrom (default: 0.1). A finer grid '
+             'costs memory as its cube.')
     return p
 
 
@@ -1514,12 +1610,43 @@ def main_adf(argv=None):
             **_output_kwargs(args))
 
 
+@_skips_a_file
+def main_density(argv=None):
+    """Entry point of the ``samos-density`` command."""
+    parser = _parser_density()
+    args = parser.parse_args(argv)
+    # Checked before the file is read: there is no point loading a
+    # trajectory to refuse it over the command line.
+    if args.species is not None and len(args.species) != 1:
+        parser.error(
+            '--species takes one symbol here, since one run writes one '
+            'grid; got {}. Run samos-density once per species.'.format(
+                ', '.join(args.species)))
+    run_density(_prepare_frames(args, allow_structures=False),
+                species=args.species, outfile=args.outfile,
+                sigma=args.sigma, n_sigma=args.n_sigma,
+                grid_spacing=args.grid_spacing, stepsize=args.stepsize,
+                verbosity=0 if args.quiet else 1)
+
+
+def main_convert(argv=None):
+    """
+    Entry point of the ``samos-convert`` command, which is
+    :func:`samos.io.lammps.main` with its return value dropped: a
+    console script that returns a trajectory would exit 1 and print
+    its repr.
+    """
+    convert_lammps_dump(argv)
+
+
 MAINS = {
     'msd': main_msd,
     'vaf': main_vaf,
     'vdos': main_vdos,
     'rdf': main_rdf,
     'adf': main_adf,
+    'density': main_density,
+    'convert': main_convert,
 }
 
 
@@ -1531,7 +1658,7 @@ def _usage(stream):
         '"samos msd ..." and "samos-msd ..." are the same thing.\n\n'
         'Commands:\n')
     for name, summary in COMMAND_SUMMARIES:
-        stream.write('  {:<6}{}\n'.format(name, summary))
+        stream.write('  {:<9}{}\n'.format(name, summary))
     stream.write(
         "\nRun 'samos COMMAND --help' for the options of one command.\n")
 

@@ -40,11 +40,12 @@ Working examples are in the `examples/` directory:
 | `ex1-compute-MSD-from-LAMMPS/` | MSD from a LAMMPS dump |
 | `ex2-compute-VAF-from-extxyz/` | VAF and VDOS from an extxyz file |
 | `ex3-compute-RDF/` | Radial distribution function |
-| `ex4-compute-ionic-density/` | Ionic probability densities |
-| `ex5-using-the-script/` | All of the above reproduced with the command-line tools |
+| `ex4-using-the-script/` | The three above reproduced with the command-line tools |
+| `ex5-compute-ionic-density/` | Ionic probability density, written as an xsf file |
 
-Run `bash examples/ex5-using-the-script/run.sh` from the repository root
-to see every command in action.
+Run `bash run.sh` from inside `examples/ex4-using-the-script/` to see
+every command in action; the paths in it are relative to that
+directory.
 
 ---
 
@@ -64,6 +65,8 @@ samos-msd TRAJECTORY [options]
 | `samos-vdos` | Vibrational density of states (Welch periodogram) |
 | `samos-rdf` | Radial distribution function and its running integral |
 | `samos-adf` | Angular distribution function over bond triplets |
+| `samos-density` | Gaussian-broadened probability density, as an xsf file |
+| `samos-convert` | Read a LAMMPS dump and write it as a trajectory |
 
 `samos` is a dispatcher for the same commands, so that `samos` on its
 own lists what is available:
@@ -81,7 +84,12 @@ tell where the list ends and the path begins.
 Time values are plain floats; the unit is set with `--t-unit`
 (choices: `fs`, `ps`, `dt`; default: `ps`).
 
-### Options accepted by every command
+### Options accepted by every analysis command
+
+`samos-convert` has a command line of its own; `samos-convert --help`
+lists it.  The three output options at the bottom of this table belong
+to the commands that produce a curve, so `samos-density`, which writes
+a grid file, does not take them.
 
 | Flag | Description |
 |------|-------------|
@@ -391,6 +399,10 @@ Command options: `-s/--stepsize N`, `-r/--radius A`, `-b/--bins N`,
 `--method {auto,ortho,skew}`.  `--species` and
 `--species-pairs` are mutually exclusive.
 
+`--write` gives three columns per pair: `rdf_{A}_{B}`, the pair density `pairdens_{A}_{B}_A-3` and the running integral `int_{A}_{B}`.
+The pair density is the number of atoms of B per cubic Angstrom at a distance r from an atom of A, and g(r) is it divided by the mean density of B in the cell.
+A molecule or any other system read without a cell has no volume and so no mean density: there is then no `rdf_` column, a line says so, and the plot draws the pair density in its place.
+
 `--method` chooses how pairs are found.  `auto` (the default) uses a
 periodic k-d tree wherever the cell is orthorhombic, which is orders
 of magnitude faster and lighter on memory for large systems, and falls
@@ -422,6 +434,43 @@ Command options: `-s/--stepsize N`, `-b/--bins N`, `-r/--radius A`,
 `--centers SYM ...`, `--species-triplets A-B-C ...`.  The three bond
 sources are mutually exclusive and one is required; `--centers` and
 `--species-triplets` are mutually exclusive.
+
+Angles and bond cutoffs are measured in open space where the frames carry no cell or their `pbc` is off, so a molecule in a box of vacuum is not bonded across the padding and the cutoffs are not capped by the box.
+
+### Ionic density
+
+`samos-density` accumulates the positions of one species into a
+gaussian-broadened probability density on a grid and writes it, with
+the structure of the first frame, to an xsf file that VESTA, XCrySDen
+and OVITO all read.  The mobile species itself is left out of the
+structure, so its density is not drawn on top of its own atoms.
+
+```bash
+# Where the lithium goes, at the default 0.3 A broadening
+samos-density traj.lammpstrj --lammps --species Li -o density.xsf
+
+# A coarser grid and every 10th frame, for a long trajectory
+samos-density traj.extxyz --species Li --grid-spacing 0.2 -s 10
+```
+
+Command options: `-o/--outfile FILE`, `--sigma A`, `--n-sigma N`,
+`--grid-spacing A`, `-s/--stepsize N`.  One run writes one grid, so
+`--species` takes a single symbol; with none it takes every atom.  The
+grid costs memory as the cube of `--grid-spacing`.
+
+### Converting a LAMMPS dump
+
+`samos-convert` reads a dump once and writes it as a samos trajectory
+or an extxyz file, so that a long dump is parsed once rather than at
+the start of every analysis.
+
+```bash
+samos-convert traj.lammpstrj --lammps-input in.lmp -o traj.tar.gz
+samos-convert traj.lammpstrj --elements Li10GeP2S12 --save-extxyz
+```
+
+It takes the reader's own options rather than the analysis ones;
+`samos-convert --help` lists them.
 
 ---
 
@@ -690,6 +739,16 @@ That silently emptied the selection whenever *atom_indices* did not
 contain index 1, and the Fortran kernel was then handed zero atoms and
 returned uninitialised memory.  *atom_indices* selects individual
 atoms, and `do_com` leaves none, so it is now skipped in that case.
+
+### `atom_indices` counts from zero
+
+`get_msd(atom_indices=[...])` used to be matched against the
+Fortran-indexed selection, so it was 1-based while
+`get_indices_of_species` and the rest of the API are 0-based: with four
+Li atoms, `atom_indices=[0]` selected nothing and returned `nan`, `[1]`
+returned atom 0 and `[4]` returned atom 3.  The indices are now
+0-based, and a selection that leaves a species with no atom raises
+instead of returning `nan`.
 
 ### Stress units
 

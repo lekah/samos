@@ -646,6 +646,133 @@ class TestPeriodicImages(unittest.TestCase):
             self.assertNotIn('every periodic image', buffer.getvalue())
 
 
+class TestPairDensity(unittest.TestCase):
+    """
+    The pair density is the local number density of species 2 at a
+    distance r from an atom of species 1, in A^-3.  It needs no cell,
+    which is what an isolated system has, and g(r) is it divided by the
+    number density of the frame.
+    """
+
+    LENGTH = 20.0
+
+    def _molecule(self, nstep=2, cell=None, pbc=False):
+        """Water, optionally in a box of vacuum."""
+        water = np.array([[0.0, 0.0, 0.0],
+                          [0.96, 0.0, 0.0],
+                          [-0.24, 0.93, 0.0]])
+        atoms = Atoms('OH2', pbc=pbc,
+                      cell=np.zeros((3, 3)) if cell is None else cell)
+        traj = Trajectory(atoms=atoms)
+        traj.set_positions(np.array([water] * nstep))
+        return traj
+
+    def test_it_is_g_of_r_times_the_density(self):
+        """The identity the two arrays stand in, on a fixed cell."""
+        traj = _gas(20, 'H60He40', self.LENGTH)
+        res = RDF(structures=traj, verbosity=0).run(radius=6.0, nbins=60)
+        volume = self.LENGTH ** 3
+        for label, n_ideal in (('H_H', 60 - 1.0), ('H_He', 40.0)):
+            np.testing.assert_allclose(
+                res.get_array('rdf_{}'.format(label)),
+                res.get_array('pairdens_{}'.format(label))
+                * volume / n_ideal,
+                rtol=1e-12)
+
+    def test_an_ideal_gas_sits_at_the_number_density(self):
+        traj = _gas(60, 'H100', self.LENGTH)
+        res = RDF(structures=traj, verbosity=0).run(radius=6.0, nbins=60)
+        radii = res.get_array('radii_H_H')
+        plateau = res.get_array('pairdens_H_H')[radii > 4.0].mean()
+        self.assertAlmostEqual(plateau, 99.0 / self.LENGTH ** 3,
+                               delta=0.0005)
+
+    def test_two_atoms_at_a_known_distance(self):
+        """One neighbour in one bin, spread over that bin's shell."""
+        atoms = Atoms('HHe', pbc=True, cell=np.eye(3) * 30.0)
+        traj = Trajectory(atoms=atoms)
+        traj.set_positions(np.array(
+            [[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]]))
+        res = RDF(structures=traj, verbosity=0).run(radius=10.0, nbins=20)
+        radii = res.get_array('radii_H_He')
+        pairdens = res.get_array('pairdens_H_He')
+        binsize = 10.0 / 20
+        filled = np.flatnonzero(pairdens)
+        self.assertEqual(len(filled), 1)
+        bin_centre = radii[filled[0]]
+        self.assertAlmostEqual(
+            pairdens[filled[0]],
+            1.0 / (4.0 * np.pi * bin_centre ** 2 * binsize), places=12)
+
+    def test_a_molecule_has_no_g_of_r(self):
+        res = RDF(structures=self._molecule(), verbosity=0).run(
+            radius=3.0, nbins=60)
+        names = res.get_arraynames()
+        self.assertIn('pairdens_H_O', names)
+        self.assertNotIn('rdf_H_O', names)
+        self.assertFalse(res.get_attr('periodic'))
+
+    def test_a_molecule_still_counts_its_neighbours(self):
+        """Counted per atom of the first species, so water gives one O
+        per H and one other H per H."""
+        res = RDF(structures=self._molecule(), verbosity=0).run(
+            radius=3.0, nbins=60)
+        self.assertAlmostEqual(res.get_array('int_H_O')[-1], 1.0,
+                               places=12)
+        self.assertAlmostEqual(res.get_array('int_H_H')[-1], 1.0,
+                               places=12)
+
+    def test_a_periodic_run_still_reports_g_of_r(self):
+        res = RDF(structures=_gas(5, 'H20He20', self.LENGTH),
+                  verbosity=0).run(radius=5.0, nbins=50)
+        self.assertIn('rdf_H_He', res.get_arraynames())
+        self.assertTrue(res.get_attr('periodic'))
+
+    def test_a_padded_box_does_not_count_images(self):
+        """Two atoms 9 A apart in a 10 A box of vacuum are 9 A apart,
+        not 1 A: the box is padding, not a lattice."""
+        positions = np.array([[[0.5, 0.5, 0.5], [9.5, 0.5, 0.5]]])
+        cell = np.eye(3) * 10.0
+        distances = {}
+        for pbc in (True, False):
+            traj = Trajectory(atoms=Atoms('HHe', pbc=pbc, cell=cell))
+            traj.set_positions(positions)
+            with warnings.catch_warnings():
+                # The periodic half asks for 9.5 A in a 10 A cell,
+                # which the radius guard rightly complains about.
+                warnings.simplefilter('ignore')
+                res = RDF(structures=traj, verbosity=0).run(
+                    radius=9.5, nbins=95)
+            distances[pbc] = res.get_attr('shortest_distance')
+        self.assertAlmostEqual(distances[True], 1.0, places=6)
+        self.assertAlmostEqual(distances[False], 9.0, places=6)
+
+    def test_a_periodic_algorithm_is_refused_without_a_cell(self):
+        for method in ('ortho', 'skew', 'images'):
+            with self.assertRaises(ValueError) as ctx:
+                RDF(structures=self._molecule(), verbosity=0).run(
+                    radius=3.0, method=method)
+            self.assertIn('isolated', str(ctx.exception))
+
+    def test_the_isolated_run_says_what_it_did(self):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            RDF(structures=self._molecule()).run(radius=3.0)
+        self.assertIn('isolated', buffer.getvalue())
+
+    def test_frames_must_agree_on_the_boundary_conditions(self):
+        from samos.structurelist import StructureList
+        water = np.zeros((3, 3))
+        water[1, 0] = 0.96
+        structures = StructureList.from_frames(
+            [water, water], [['O', 'H', 'H']] * 2,
+            np.array([np.eye(3) * 10.0] * 2),
+            pbc=[[True] * 3, [False] * 3])
+        with self.assertRaises(ValueError) as ctx:
+            RDF(structures=structures, verbosity=0).run(radius=3.0)
+        self.assertIn('boundary conditions', str(ctx.exception))
+
+
 class TestWrappedPositions(unittest.TestCase):
     """The RDF wraps every position into the cell itself, so a
     trajectory marked as holding wrapped positions is no obstacle to
