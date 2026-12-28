@@ -93,6 +93,7 @@ a grid file, does not take them.
 
 | Flag | Description |
 |------|-------------|
+| `--format NAME` | How to read the file: `samos`, `lammps`, or any format ASE reads (`extxyz`, `cif`, `traj`, ...); the default `auto` goes by the file |
 | `--lammps` | Read as LAMMPS dump (file must have an `element` column) |
 | `--lammps-types SYM ...` | Read as LAMMPS dump; map integer types to symbols in order |
 | `--lammps-elements SYM...\|FORMULA` | Read as LAMMPS dump; assign symbols per atom or via formula |
@@ -106,6 +107,12 @@ a grid file, does not take them.
 | `--plot` | Show the plot interactively |
 | `--savefig FILE` | Save the plot to FILE |
 | `-q/--quiet` | Silence the analyzer progress output |
+
+### What a command does when something is wrong
+
+A mistake in the input -- a species the file does not contain, a format name that is not one, a file that is not there -- is reported as one line, `samos-rdf: error: ...`, and the command exits 2.
+`--allow-missing-species` on a file that contains none of them writes nothing and exits 0, so a shell loop over many trajectories goes on to the next.
+Anything else is reported as a serious error, with the traceback and a pointer to the issue tracker, and the command exits 1.
 
 ### Options that need a real trajectory
 
@@ -194,8 +201,8 @@ atoms change between frames.
 
 ### Reading LAMMPS dump files
 
-LAMMPS dump files are not auto-detected.  Use one of these flags to
-tell samos how to resolve element names:
+A dump is recognised by its contents, so reading one takes no flag at all.
+The flags below say how to resolve element names, which a dump without an `element` column does not carry, and `--format lammps` forces the reader on a file that samos would otherwise hand to ASE.
 
 ```bash
 # Dump has an 'element' column -- no element list needed
@@ -208,6 +215,9 @@ samos-msd traj.lammpstrj --lammps-types Li Ge P S --timestep 2
 # Accepts a formula string or a space-separated list
 samos-msd traj.lammpstrj --lammps-elements Li10GeP2S12 --timestep 2
 samos-msd traj.lammpstrj --lammps-elements Al Al Al --timestep 2
+
+# A file whose name says nothing about its contents
+samos-rdf frames.dat --format extxyz -r 5
 ```
 
 Preprocessing, on the commands that take a trajectory:

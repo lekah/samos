@@ -18,12 +18,15 @@ Commands: msd, vaf, vdos, rdf, adf.
 """
 
 import sys
+import tarfile
+import traceback
 from argparse import ArgumentParser, ArgumentTypeError
 from functools import wraps
 from warnings import warn
 
 import numpy as np
 from ase.io import read
+from ase.io.formats import UnknownFileTypeError, filetype, ioformats
 from matplotlib import pyplot as plt
 from matplotlib.gridspec import GridSpec
 from samos.structurelist import StructureList
@@ -36,6 +39,7 @@ from samos.io.lammps import (
 )
 from samos.analysis.get_gaussian_density import get_gaussian_density
 from samos.analysis.dynamics import DynamicsAnalyzer
+from samos.utils.exceptions import InputError
 from samos.utils.precision import PRECISIONS, parse_precision
 from samos.analysis.rdf import RDF, ADF, pairs_with_other_species
 from samos.utils.units import UNIT_SYSTEMS
@@ -246,22 +250,65 @@ def _timestep_candidates(traj, aselist, trajectory_path, time_file,
     return candidates
 
 
+# What ASE calls a text dump, which samos reads with its own reader.
+_ASE_DUMP_FORMATS = ('lammps-dump-text',)
+
+
+def _resolve_format(file_format, trajectory_path, lammps_options):
+    """
+    The format to read *trajectory_path* as.
+
+    :param str file_format:
+        What was asked for: ``'samos'``, ``'lammps'``, a format name
+        ASE knows, or ``'auto'`` to work it out from the file.
+    :param bool lammps_options:
+        Whether a ``--lammps*`` option was given, which names the
+        format by itself.
+    :returns: ``'samos'``, ``'lammps'``, or a format name for ASE.
+    :raises ValueError:
+        If the name is one neither samos nor ASE reads, or if it
+        contradicts the LAMMPS options.
+    """
+    if file_format != 'auto':
+        if (file_format not in ('samos', 'lammps')
+                and file_format not in ioformats):
+            raise ValueError(
+                "'{}' is not a format samos reads. Pass samos for a "
+                'file written by samos, lammps for a dump, or any '
+                'format ASE reads (extxyz, cif, traj, ...).'.format(
+                    file_format))
+        if lammps_options and file_format != 'lammps':
+            raise ValueError(
+                '--format {} and the --lammps options disagree: the '
+                'latter read the file as a dump.'.format(file_format))
+        return file_format
+    if lammps_options:
+        return 'lammps'
+    if tarfile.is_tarfile(trajectory_path):
+        return 'samos'
+    detected = filetype(trajectory_path, read=True)
+    if detected in _ASE_DUMP_FORMATS:
+        return 'lammps'
+    return detected
+
+
 def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
                     lammps_elements=None, lammps=False, units=None,
                     allow_structures=False, changing_atoms=None,
                     precision='auto', ignore_positions=False,
                     lammps_input=None, time_file=None, time_column=None,
-                    step_column=None, quiet=False):
+                    step_column=None, quiet=False, file_format='auto'):
     """
     Load a trajectory from *trajectory_path* and return a
     :class:`~samos.trajectory.Trajectory` instance.
 
     :param str trajectory_path:
-        Path to the trajectory file. When *lammps* is True,
-        *lammps_types* is given, or *lammps_elements* is given, the
-        file is read as a LAMMPS dump; the ``.extxyz`` format is read
-        via ASE; all other formats are passed to
-        :meth:`~samos.trajectory.Trajectory.load_file`.
+        Path to the trajectory file.
+    :param str file_format:
+        How to read it: ``'samos'`` for a file written by
+        :meth:`~samos.utils.attributed_array.AttributedArray.save`,
+        ``'lammps'`` for a dump, or any format ASE reads.  ``'auto'``,
+        the default, goes by :func:`_resolve_format`.
     :param float timestep:
         If given, override the timestep stored in the file
         (femtoseconds) and skip working one out from the file.
@@ -327,7 +374,10 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
         If the frames differ and *allow_structures* is False.
     """
     policy = _changing_atoms_policy(changing_atoms, allow_structures)
-    if lammps_types is not None or lammps_elements is not None or lammps:
+    resolved = _resolve_format(
+        file_format, trajectory_path,
+        lammps_types is not None or lammps_elements is not None or lammps)
+    if resolved == 'lammps':
         try:
             return read_lammps_dump(trajectory_path,
                                     types=lammps_types,
@@ -353,10 +403,16 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
             raise ValueError(_ragged_frames_message(
                 trajectory_path, str(exc))) from exc
     aselist = None
-    try:
-        traj = Trajectory.load_file(trajectory_path)
-    except Exception:
-        aselist = read(trajectory_path, format='extxyz', index=':')
+    if resolved == 'samos':
+        try:
+            traj = Trajectory.load_file(trajectory_path)
+        except Exception as exc:
+            # Whatever the archive reader raises, the file is not one.
+            raise ValueError(
+                "'{}' could not be read as a samos archive: {}".format(
+                    trajectory_path, exc)) from exc
+    else:
+        aselist = read(trajectory_path, format=resolved, index=':')
         # Asked before building anything rather than by catching
         # from_atoms, so that the two cases are told apart by the one
         # property that distinguishes them rather than by which
@@ -922,7 +978,15 @@ def _frames_parser():
     p = ArgumentParser(add_help=False)
     p.add_argument(
         'trajectory_path',
-        help='Path to the trajectory file (.extxyz or native samos format).')
+        help='Path to the trajectory file. Its format is worked out '
+             'from the file unless --format says otherwise.')
+    p.add_argument(
+        '--format', default='auto', metavar='NAME',
+        help='How to read the file: "samos" for one written by samos, '
+             '"lammps" for a dump, or any format ASE reads (extxyz, '
+             'cif, traj, ...). The default, "auto", reads a samos '
+             'archive or a dump where the file is one and otherwise '
+             'lets ASE name the format.')
     p.add_argument(
         '--lammps-types', nargs='+', metavar='SYMBOL',
         dest='lammps_types',
@@ -1319,17 +1383,48 @@ class NoSpeciesLeft(Exception):
     """
 
 
-def _skips_a_file(main):
+# Exception types a command raises on purpose, whose message is
+# written to be read.  ValueError covers TimestepConflict and
+# ChangingAtomsInDump; OSError covers a file that is missing and the
+# parse errors of the ASE readers.
+_USER_ERRORS = (InputError, ValueError, TypeError, KeyError, OSError,
+                UnknownFileTypeError)
+
+
+def _error_message(exc):
+    """The message of *exc*, without the quotes a KeyError adds."""
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc)
+
+
+def _reports_errors(main):
     """
-    Let an entry point end quietly when there is nothing left to
-    analyse.
+    Report what an entry point raises on purpose as the message alone
+    and exit status 2, end quietly when there is nothing left to
+    analyse, and keep the traceback for everything else.
     """
+    prog = main.__name__.replace('main_', 'samos-')
+
     @wraps(main)
     def wrapper(argv=None):
         try:
             return main(argv)
         except NoSpeciesLeft as exc:
             print(exc)
+            return 0
+        except _USER_ERRORS as exc:
+            sys.stderr.write('{}: error: {}\n'.format(
+                prog, _error_message(exc)))
+            return 2
+        except Exception:
+            sys.stderr.write(
+                '{}: serious error. If you suspect a bug, please '
+                'report it on\n'
+                'https://github.com/lekah/samos/issues\n'
+                'together with arguments and input files.\n'.format(prog))
+            traceback.print_exc()
+            return 1
     return wrapper
 
 
@@ -1461,7 +1556,8 @@ def _prepare_frames(args, allow_structures=True):
                                                  None),
                              step_column=getattr(args, 'step_column',
                                                  None),
-                             quiet=args.quiet)
+                             quiet=args.quiet,
+                             file_format=args.format)
 
     if args.index is not None:
         frames = frames.slice_steps(args.index)
@@ -1552,7 +1648,7 @@ def _output_kwargs(args):
                 verbosity=0 if args.quiet else 1)
 
 
-@_skips_a_file
+@_reports_errors
 def main_msd(argv=None):
     """Entry point of the ``samos-msd`` command."""
     parser = _parser_msd()
@@ -1567,7 +1663,7 @@ def main_msd(argv=None):
             **_output_kwargs(args))
 
 
-@_skips_a_file
+@_reports_errors
 def main_vaf(argv=None):
     """Entry point of the ``samos-vaf`` command."""
     args = _parser_vaf().parse_args(argv)
@@ -1579,7 +1675,7 @@ def main_vaf(argv=None):
             precision=args.precision, **_output_kwargs(args))
 
 
-@_skips_a_file
+@_reports_errors
 def main_vdos(argv=None):
     """Entry point of the ``samos-vdos`` command."""
     args = _parser_vdos().parse_args(argv)
@@ -1588,7 +1684,7 @@ def main_vdos(argv=None):
              precision=args.precision, **_output_kwargs(args))
 
 
-@_skips_a_file
+@_reports_errors
 def main_rdf(argv=None):
     """Entry point of the ``samos-rdf`` command."""
     args = _parser_rdf().parse_args(argv)
@@ -1598,7 +1694,7 @@ def main_rdf(argv=None):
             **_output_kwargs(args))
 
 
-@_skips_a_file
+@_reports_errors
 def main_adf(argv=None):
     """Entry point of the ``samos-adf`` command."""
     args = _parser_adf().parse_args(argv)
@@ -1610,7 +1706,7 @@ def main_adf(argv=None):
             **_output_kwargs(args))
 
 
-@_skips_a_file
+@_reports_errors
 def main_density(argv=None):
     """Entry point of the ``samos-density`` command."""
     parser = _parser_density()
@@ -1629,6 +1725,7 @@ def main_density(argv=None):
                 verbosity=0 if args.quiet else 1)
 
 
+@_reports_errors
 def main_convert(argv=None):
     """
     Entry point of the ``samos-convert`` command, which is

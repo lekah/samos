@@ -262,8 +262,9 @@ class TestCommands(CLITestCase):
         # --species comes from the shared parser and --species-pairs from
         # the rdf parser, so argparse cannot enforce this for us.
         with self.assertRaises(ValueError):
-            cli.main_rdf([self.traj_path, '-r', '4', '-q',
-                          '--species', 'Li', '--species-pairs', 'Li-O'])
+            cli.main_rdf.__wrapped__(
+                [self.traj_path, '-r', '4', '-q',
+                 '--species', 'Li', '--species-pairs', 'Li-O'])
 
 
 class TestIndex(CLITestCase):
@@ -411,8 +412,8 @@ class TestMixedStructures(CLITestCase):
 
     def test_msd_refuses_a_mixed_file_with_a_reason(self):
         with self.assertRaises(ValueError) as ctx:
-            cli.main_msd([self.mixed_path, '-q',
-                          '--write', self.out('msd.csv')])
+            cli.main_msd.__wrapped__([self.mixed_path, '-q',
+                                      '--write', self.out('msd.csv')])
         message = str(ctx.exception)
         self.assertIn('not all hold the same atoms', message)
         self.assertIn('samos-rdf', message)
@@ -440,9 +441,9 @@ class TestMixedStructures(CLITestCase):
         with open(bonds_file, 'w') as handle:
             handle.write('Bonds\n\n1 1 1 2\n')
         with self.assertRaises(TypeError) as ctx:
-            cli.main_adf([self.mixed_path, '-q',
-                          '--bonds-file', bonds_file,
-                          '--write', self.out('adf.csv')])
+            cli.main_adf.__wrapped__([self.mixed_path, '-q',
+                                      '--bonds-file', bonds_file,
+                                      '--write', self.out('adf.csv')])
         self.assertIn('same atoms in the same order', str(ctx.exception))
 
     def test_an_ordinary_trajectory_still_loads_for_every_command(self):
@@ -466,14 +467,14 @@ class TestMixedStructures(CLITestCase):
 
     def test_msd_refuses_to_read_a_mixed_file_as_structures(self):
         with self.assertRaises(ValueError) as ctx:
-            cli.main_msd([self.mixed_path, '-q',
-                          '--changing-atoms', 'structures'])
+            cli.main_msd.__wrapped__([self.mixed_path, '-q',
+                                      '--changing-atoms', 'structures'])
         self.assertIn('samos-rdf', str(ctx.exception))
 
     def test_rdf_can_be_told_to_refuse_a_mixed_file(self):
         with self.assertRaises(ValueError) as ctx:
-            cli.main_rdf([self.mixed_path, '-r', '4', '-q',
-                          '--changing-atoms', 'error'])
+            cli.main_rdf.__wrapped__([self.mixed_path, '-r', '4', '-q',
+                                      '--changing-atoms', 'error'])
         self.assertIn('not all hold the same atoms', str(ctx.exception))
 
 
@@ -533,8 +534,8 @@ class TestMixedLammpsDump(CLITestCase):
 
     def test_msd_refuses_a_mixed_dump_with_a_reason(self):
         with self.assertRaises(ValueError) as ctx:
-            cli.main_msd([self.dump_path, '-q', '--timestep', '1',
-                          '--lammps-types', 'Li', 'O'])
+            cli.main_msd.__wrapped__([self.dump_path, '-q', '--timestep', '1',
+                                      '--lammps-types', 'Li', 'O'])
         message = str(ctx.exception)
         self.assertIn('not all hold the same atoms', message)
         self.assertIn('samos-rdf', message)
@@ -742,8 +743,9 @@ class TestIgnorePositions(CLITestCase):
         path = self._dump(os.path.join(self.tmpdir, 'vel.lammpstrj'),
                           with_positions=False)
         with self.assertRaises(ValueError) as ctx:
-            cli.main_vdos([path, '--timestep', '1', '-q', '--recenter',
-                           '--lammps-types', 'Li', 'O'])
+            cli.main_vdos.__wrapped__(
+                [path, '--timestep', '1', '-q', '--recenter',
+                 '--lammps-types', 'Li', 'O'])
         self.assertIn('--recenter', str(ctx.exception))
 
 
@@ -843,10 +845,11 @@ class TestSpeciesValidation(CLITestCase):
 
     def test_msd_refuses_a_species_that_is_not_there(self):
         with self.assertRaises(ValueError) as caught:
-            cli.main_msd([self.traj_path, '--timestep', '1', '-q',
-                          '--t-unit', 'dt', '-ts', '5', '-te', '20',
-                          '--species', 'Na',
-                          '--write', self.out('msd.csv')])
+            cli.main_msd.__wrapped__(
+                [self.traj_path, '--timestep', '1', '-q',
+                 '--t-unit', 'dt', '-ts', '5', '-te', '20',
+                 '--species', 'Na',
+                 '--write', self.out('msd.csv')])
         message = str(caught.exception)
         self.assertIn('Na', message)
         self.assertIn('Li', message)
@@ -854,33 +857,38 @@ class TestSpeciesValidation(CLITestCase):
 
     def test_vdos_refuses_it_too(self):
         with self.assertRaises(ValueError):
-            cli.main_vdos([self.traj_path, '--timestep', '1', '-q',
-                           '--compute-velocities', '--species', 'Na'])
+            cli.main_vdos.__wrapped__(
+                [self.traj_path, '--timestep', '1', '-q',
+                 '--compute-velocities', '--species', 'Na'])
 
     def test_rdf_refuses_half_of_a_pair(self):
         with self.assertRaises(ValueError):
-            cli.main_rdf([self.traj_path, '-r', '4', '-b', '20', '-q',
-                          '--species-pairs', 'Li-Na'])
+            cli.main_rdf.__wrapped__(
+                [self.traj_path, '-r', '4', '-b', '20', '-q',
+                 '--species-pairs', 'Li-Na'])
 
     def test_adf_refuses_a_center(self):
         with self.assertRaises(ValueError):
-            cli.main_adf([self.traj_path, '-r', '3', '-b', '20', '-q',
-                          '--centers', 'Na'])
+            cli.main_adf.__wrapped__(
+                [self.traj_path, '-r', '3', '-b', '20', '-q',
+                 '--centers', 'Na'])
 
     def test_adf_refuses_a_member_of_a_triplet(self):
         with self.assertRaises(ValueError):
-            cli.main_adf([self.traj_path, '-r', '3', '-b', '20', '-q',
-                          '--species-triplets', 'O-Na-O'])
+            cli.main_adf.__wrapped__(
+                [self.traj_path, '-r', '3', '-b', '20', '-q',
+                 '--species-triplets', 'O-Na-O'])
 
     def test_adf_refuses_a_bond_cutoff_species(self):
         with self.assertRaises(ValueError):
-            cli.main_adf([self.traj_path, '-b', '20', '-q',
-                          '--bonds', 'Na-O:1.0:2.0'])
+            cli.main_adf.__wrapped__([self.traj_path, '-b', '20', '-q',
+                                      '--bonds', 'Na-O:1.0:2.0'])
 
     def test_a_pair_needs_two_species(self):
         with self.assertRaises(ValueError) as caught:
-            cli.main_rdf([self.traj_path, '-r', '4', '-b', '20', '-q',
-                          '--species-pairs', 'LiO'])
+            cli.main_rdf.__wrapped__(
+                [self.traj_path, '-r', '4', '-b', '20', '-q',
+                 '--species-pairs', 'LiO'])
         self.assertIn('A-B', str(caught.exception))
 
     def test_the_species_that_are_there_can_be_analysed_alone(self):
@@ -1093,6 +1101,222 @@ class TestIsolatedRdfOutput(CLITestCase):
             self.out('rdf.csv'),
             'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
 
+
+def _run_cli(main, argv):
+    """
+    Run an entry point as the shell does and collect what the user
+    would see.
+
+    :returns: ``(status, stdout, stderr)``
+    """
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = main(argv)
+    return status, out.getvalue(), err.getvalue()
+
+
+class TestErrorReporting(CLITestCase):
+    """
+    An error a command raises on purpose reaches the user as its
+    message and exit status 2.  Anything else keeps its traceback.
+    """
+
+    def test_a_missing_species_is_one_line(self):
+        status, _, err = _run_cli(cli.main_rdf, [
+            self.traj_path, '-r', '4', '-b', '20', '-q',
+            '--species', 'Zr', '--write', self.out('rdf.csv')])
+        self.assertEqual(status, 2)
+        self.assertTrue(err.startswith('samos-rdf: error: '), err)
+        self.assertIn('does not contain', err)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_a_missing_file_is_one_line(self):
+        status, _, err = _run_cli(cli.main_rdf, [
+            self.out('nowhere.extxyz'), '-r', '4', '-b', '20', '-q'])
+        self.assertEqual(status, 2)
+        self.assertNotIn('Traceback', err)
+        self.assertIn('nowhere.extxyz', err)
+
+    def test_a_ragged_file_is_one_line(self):
+        path = os.path.join(self.tmpdir, 'mixed.extxyz')
+        _write_mixed_extxyz(path)
+        status, _, err = _run_cli(cli.main_msd, [
+            path, '-q', '--timestep', '1', '--write', self.out('m.csv')])
+        self.assertEqual(status, 2)
+        self.assertIn('do not all hold the same atoms', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_every_command_reports_a_missing_file(self):
+        # samos-adf needs a bond cutoff before it will look at a file,
+        # and samos-convert takes an output path.
+        extras = {'adf': ['-r', '3'],
+                  'convert': ['-o', self.out('converted.tar.gz')]}
+        for name, main in sorted(cli.MAINS.items()):
+            status, _, err = _run_cli(
+                main, [self.out('nowhere.extxyz'), '-q']
+                + extras.get(name, []))
+            self.assertEqual(status, 2, name)
+            self.assertNotIn('Traceback', err, name)
+            self.assertTrue(
+                err.startswith('samos-{}: error: '.format(name)), err)
+
+    def test_the_dispatcher_passes_the_status_on(self):
+        with _silence_argparse():
+            status = cli.main(['rdf', self.out('nowhere.extxyz'), '-q'])
+        self.assertEqual(status, 2)
+
+    def test_an_unexpected_error_keeps_its_traceback(self):
+        def boom(*args, **kwargs):
+            raise ZeroDivisionError('from the kernel')
+
+        original = cli.run_rdf
+        cli.run_rdf = boom
+        try:
+            status, _, err = _run_cli(cli.main_rdf, [
+                self.traj_path, '-r', '4', '-b', '20', '-q'])
+        finally:
+            cli.run_rdf = original
+        self.assertEqual(status, 1)
+        self.assertIn('serious error', err)
+        self.assertIn('github.com/lekah/samos/issues', err)
+        self.assertIn('\nTraceback', err)
+        self.assertIn('ZeroDivisionError', err)
+
+    def test_a_key_error_loses_its_quotes(self):
+        path = os.path.join(self.tmpdir, 'novel.extxyz')
+        _write_extxyz(path, nstep=4)
+        status, _, err = _run_cli(cli.main_vdos, [
+            path, '-q', '--timestep', '1', '--write', self.out('v.csv')])
+        self.assertEqual(status, 2)
+        self.assertNotIn("error: '", err)
+        self.assertIn('velocities', err)
+
+    def test_a_skipped_file_still_exits_zero(self):
+        status, out, err = _run_cli(cli.main_rdf, [
+            self.traj_path, '-r', '4', '-b', '20', '-q',
+            '--species', 'Zr', '--allow-missing-species',
+            '--write', self.out('rdf.csv')])
+        self.assertIn(status, (0, None))
+        self.assertEqual(err, '')
+        self.assertIn('Zr', out)
+
+
+class TestFormatFlag(CLITestCase):
+    """
+    --format says how to read the file.  Without it the format is
+    worked out from the LAMMPS options, from whether the file is a
+    samos archive, and otherwise by ASE.
+    """
+
+    def _dump(self, name='traj.lammpstrj'):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, 'w') as f:
+            for step in (0, 100):
+                f.write('ITEM: TIMESTEP\n{}\n'.format(step))
+                f.write('ITEM: NUMBER OF ATOMS\n4\n')
+                f.write('ITEM: BOX BOUNDS pp pp pp\n'
+                        '0.0 10.0\n0.0 10.0\n0.0 10.0\n')
+                f.write('ITEM: ATOMS id element xu yu zu\n'
+                        '1 Li 0.0 0.0 0.0\n'
+                        '2 Li 2.0 0.0 0.0\n'
+                        '3 O 1.0 1.0 1.0\n'
+                        '4 O 3.0 1.0 1.0\n')
+        return path
+
+    def test_an_unknown_format_is_refused(self):
+        status, _, err = _run_cli(cli.main_rdf, [
+            self.traj_path, '-r', '4', '-b', '20', '-q',
+            '--format', 'nonsense'])
+        self.assertEqual(status, 2)
+        self.assertIn('nonsense', err)
+        self.assertIn('samos', err)
+        self.assertIn('lammps', err)
+
+    def test_it_reads_a_misnamed_file(self):
+        path = os.path.join(self.tmpdir, 'frames.dat')
+        _write_extxyz(path, nstep=4)
+        cli.main_rdf([path, '-r', '4', '-b', '20', '-q',
+                      '--format', 'extxyz', '--species-pairs', 'Li-O',
+                      '--write', self.out('rdf.csv')])
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
+
+    def test_a_broken_archive_reports_itself(self):
+        import tarfile
+        path = os.path.join(self.tmpdir, 'broken.tar.gz')
+        junk = os.path.join(self.tmpdir, 'junk.txt')
+        with open(junk, 'w') as handle:
+            handle.write('not a trajectory\n')
+        with tarfile.open(path, 'w:gz') as tar:
+            tar.add(junk, arcname='junk.txt')
+        status, _, err = _run_cli(cli.main_rdf, [
+            path, '-r', '4', '-b', '20', '-q'])
+        self.assertEqual(status, 2)
+        self.assertNotIn('xyz', err)
+
+    def test_a_samos_archive_is_read_without_the_flag(self):
+        from samos.trajectory import Trajectory
+        archive = self.out('traj.tar.gz')
+        cli.main_convert([self._dump(), '-o', archive,
+                          '--timestep', '1', '-q'])
+        self.assertIsInstance(Trajectory.load_file(archive), Trajectory)
+        cli.main_rdf([archive, '-r', '4', '-b', '20', '-q',
+                      '--species-pairs', 'Li-O',
+                      '--write', self.out('rdf.csv')])
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O', min_rows=2)
+
+    def test_format_samos_on_an_extxyz_file_says_so(self):
+        status, _, err = _run_cli(cli.main_rdf, [
+            self.traj_path, '-r', '4', '-b', '20', '-q',
+            '--format', 'samos'])
+        self.assertEqual(status, 2)
+        self.assertIn('samos archive', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_a_dump_needs_no_flag(self):
+        cli.main_rdf([self._dump(), '-r', '4', '-b', '20', '-q',
+                      '--species-pairs', 'Li-O',
+                      '--write', self.out('rdf.csv')])
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
+
+    def test_format_lammps_reads_a_dump_whatever_it_is_called(self):
+        cli.main_rdf([self._dump('frames.out'), '-r', '4', '-b', '20',
+                      '-q', '--format', 'lammps',
+                      '--species-pairs', 'Li-O',
+                      '--write', self.out('rdf.csv')])
+        self.assert_csv(
+            self.out('rdf.csv'),
+            'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
+
+    def test_a_format_that_contradicts_the_lammps_options(self):
+        status, _, err = _run_cli(cli.main_rdf, [
+            self._dump(), '-r', '4', '-b', '20', '-q',
+            '--format', 'extxyz', '--lammps'])
+        self.assertEqual(status, 2)
+        self.assertIn('--format extxyz', err)
+
+    def test_ase_reads_what_it_knows(self):
+        path = os.path.join(self.tmpdir, 'frames.traj')
+        rng = np.random.default_rng(3)
+        images = []
+        for _ in range(4):
+            atoms = Atoms('Li4O4', cell=np.eye(3) * 10.0, pbc=True)
+            atoms.set_positions(rng.random((8, 3)) * 10.0)
+            images.append(atoms)
+        ase_write(path, images, format='traj')
+        for extra in ([], ['--format', 'traj']):
+            cli.main_rdf([path, '-r', '4', '-b', '20', '-q',
+                          '--species-pairs', 'Li-O',
+                          '--write', self.out('rdf.csv')] + extra)
+            self.assert_csv(
+                self.out('rdf.csv'),
+                'radius_A,rdf_Li_O,pairdens_Li_O_A-3,int_Li_O')
 
 if __name__ == '__main__':
     # This file's argparse usage/error text (tested deliberately, see
