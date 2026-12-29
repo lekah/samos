@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import io
+import os
 import re
 import unittest
 import warnings
@@ -1173,6 +1174,166 @@ class TestAtomIndices(unittest.TestCase):
                 t_end_fit=50, t_unit='dt', atom_indices=[2, 3],
                 species_of_interest=['Li'])
         self.assertIn('atom_indices', str(ctx.exception))
+
+
+def _walk(nstep, nat, rng, scale=1.0):
+    """A random walk, diffusive at every lag."""
+    return scale * np.cumsum(rng.normal(size=(nstep, nat, 3)), axis=0)
+
+
+def _trapped(nstep, nat, rng, pull=0.3, tau=10.0):
+    """
+    A particle bound to its origin, diffusive at no lag.
+
+    Its velocity stays correlated over *tau* steps, so it is ballistic
+    below that and held by *pull* above it, as a caged atom is.
+    """
+    decay = np.exp(-1.0 / tau)
+    noise = rng.normal(size=(nstep, nat, 3)) * np.sqrt(1 - decay ** 2)
+    v = np.zeros((nstep, nat, 3))
+    x = np.zeros((nstep, nat, 3))
+    for i in range(1, nstep):
+        v[i] = decay * v[i - 1] + noise[i]
+        x[i] = (1 - pull) * x[i - 1] + v[i]
+    return x
+
+
+def _ballistic_then_diffusive(nstep, nat, rng, tau=20.0):
+    """A walk whose velocity stays correlated over *tau* steps."""
+    decay = np.exp(-1.0 / tau)
+    noise = rng.normal(size=(nstep, nat, 3)) * np.sqrt(1 - decay ** 2)
+    v = np.zeros((nstep, nat, 3))
+    for i in range(1, nstep):
+        v[i] = decay * v[i - 1] + noise[i]
+    return np.cumsum(v, axis=0)
+
+
+class TestAutoWindowAndBlocks(unittest.TestCase):
+    """
+    The window and the block layout worked out from the data.
+
+    A random walk is diffusive at every lag, so its window is whatever
+    the cap leaves; a trapped particle has none at all.
+    """
+
+    def _analyzer(self, positions, symbols, verbosity=0):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        traj = Trajectory(atoms=Atoms(symbols), timestep=1000.,
+                          positions=positions)
+        return DynamicsAnalyzer(trajectories=[traj], verbosity=verbosity)
+
+    def test_a_random_walk_gets_a_window_and_five_blocks(self):
+        from samos.analysis.dynamics import TARGET_BLOCKS
+        rng = np.random.default_rng(0)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            msd = self._analyzer(_walk(1200, 20, rng), 'Li20',
+                                 verbosity=1).get_msd(
+                t_start_fit='auto', t_end_fit='auto', nr_of_blocks='auto')
+        printed = out.getvalue()
+        self.assertIn('Window and blocks worked out', printed)
+        self.assertIn('local slope', printed)
+        self.assertRegex(printed, r'{} block'.format(TARGET_BLOCKS))
+        self.assertGreater(msd.get_attrs()['Li']['diffusion_mean_cm2_s'], 0)
+
+    def test_a_trapped_particle_has_no_window(self):
+        from samos.utils.exceptions import InputError
+        rng = np.random.default_rng(1)
+        with self.assertRaises(InputError) as ctx:
+            self._analyzer(_trapped(1200, 20, rng), 'Li20').get_msd(
+                t_start_fit='auto', t_end_fit='auto', nr_of_blocks='auto')
+        self.assertIn('local slope', str(ctx.exception))
+        self.assertIn('too short', str(ctx.exception))
+
+    def test_an_immobile_species_does_not_vote(self):
+        rng = np.random.default_rng(2)
+        positions = np.concatenate(
+            (_walk(1200, 10, rng), _trapped(1200, 10, rng)), axis=1)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            msd = self._analyzer(positions, 'Li10O10',
+                                 verbosity=1).get_msd(
+                t_start_fit='auto', t_end_fit='auto', nr_of_blocks='auto')
+        printed = out.getvalue()
+        self.assertRegex(printed, r'local slope.*Li 0\.9')
+        self.assertRegex(printed, r'local slope.*O 0\.[0-5]')
+        attrs = msd.get_attrs()
+        self.assertGreater(attrs['Li']['diffusion_mean_cm2_s'],
+                           10 * attrs['O']['diffusion_mean_cm2_s'])
+
+    def test_blocks_alone_leave_the_window_alone(self):
+        rng = np.random.default_rng(3)
+        msd = self._analyzer(_walk(1200, 20, rng), 'Li20').get_msd(
+            t_unit='dt', t_start_fit=50, t_end_fit=100,
+            nr_of_blocks='auto')
+        self.assertEqual(len(msd.get_array('t_list_fs')), 100)
+
+    def test_an_early_explicit_start_warns(self):
+        rng = np.random.default_rng(4)
+        positions = _ballistic_then_diffusive(4000, 10, rng)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            self._analyzer(positions, 'Li10').get_msd(
+                t_unit='dt', t_start_fit=1, t_end_fit='auto',
+                nr_of_blocks=2)
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any('becomes linear' in m for m in messages),
+                        messages)
+
+    def test_few_blocks_warn(self):
+        rng = np.random.default_rng(5)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            self._analyzer(_walk(1200, 20, rng), 'Li20').get_msd(
+                t_unit='dt', t_start_fit=10, t_end_fit=500,
+                nr_of_blocks='auto')
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any('indicative' in m for m in messages), messages)
+
+    def test_the_power_spectrum_refuses_auto(self):
+        from samos.utils.exceptions import InputError
+        rng = np.random.default_rng(6)
+        analyzer = self._analyzer(_walk(1200, 20, rng), 'Li20')
+        with self.assertRaises(InputError) as ctx:
+            analyzer.get_power_spectrum(nr_of_blocks='auto')
+        self.assertIn('Pass a number', str(ctx.exception))
+
+    def test_the_lag_window_follows_the_fit_window(self):
+        rng = np.random.default_rng(7)
+        msd = self._analyzer(_walk(1200, 20, rng), 'Li20').get_msd(
+            t_start_fit='auto', t_end_fit='auto', nr_of_blocks='auto')
+        # The cap leaves 1200 / (5 + 1) steps of lag.
+        self.assertEqual(len(msd.get_array('t_list_fs')), 200)
+
+
+class TestExplicitWindowGoldenValues(unittest.TestCase):
+    """
+    The numbers an explicit fit window gives, pinned.
+
+    Auto windows were added beside this path; these values say that
+    naming a window still goes through the same arithmetic it did
+    before.
+    """
+
+    DATA = os.path.join(os.path.dirname(__file__), '..', 'examples',
+                        'data', 'Al31-1200K-1ps.lammpstrj')
+
+    def test_al_msd_fifty_to_hundred_ps_over_four_blocks(self):
+        from samos.analysis.dynamics import DynamicsAnalyzer
+        from samos.io.lammps import read_lammps_dump
+        traj = read_lammps_dump(self.DATA, elements=['Al'] * 31,
+                                timestep=1000.0, quiet=True)
+        msd = DynamicsAnalyzer(trajectories=[traj], verbosity=0).get_msd(
+            t_unit='ps', t_start_fit=50, t_end_fit=100, nr_of_blocks=4)
+        found = msd.get_attrs()['Al']
+        self.assertAlmostEqual(found['diffusion_mean_cm2_s'],
+                               8.007480670764772e-07, places=15)
+        self.assertAlmostEqual(found['diffusion_std_cm2_s'],
+                               1.6573942526645767e-07, places=15)
+        self.assertAlmostEqual(found['diffusion_sem_cm2_s'],
+                               9.56897017929232e-08, places=15)
+        self.assertAlmostEqual(found['slope_msd_mean'],
+                               4.8044884024588636e-05, places=13)
 
 
 if __name__ == '__main__':

@@ -466,8 +466,8 @@ def load_trajectory(trajectory_path, timestep=None, lammps_types=None,
 
 
 def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
-            t_start_fit=5., t_end_fit=10., t_unit='ps', nblocks=1,
-            write=None, verbosity=1, precision='auto'):
+            t_start_fit='auto', t_end_fit='auto', t_unit='ps',
+            nblocks='auto', write=None, verbosity=1, precision='auto'):
     """
     Compute the MSD for *traj* and optionally display or save a plot.
 
@@ -482,15 +482,17 @@ def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
         Show the MSD plot interactively (requires a display).
     :param str savefig:
         File path to save the plot. Mutually exclusive with *plot*.
-    :param float t_start_fit:
-        Start of the linear-fit window (in *t_unit*; default 5).
-    :param float t_end_fit:
-        End of the linear-fit window (in *t_unit*; default 10).
+    :param t_start_fit:
+        Start of the linear-fit window (in *t_unit*), or ``'auto'`` to
+        take it from the local slope of the MSD.
+    :param t_end_fit:
+        End of the linear-fit window (in *t_unit*), or ``'auto'``.
     :param str t_unit:
         Time unit for *t_start_fit* and *t_end_fit*
         (``'fs'``, ``'ps'``, or ``'dt'``; default ``'ps'``).
-    :param int nblocks:
-        Number of blocks to split the trajectory into (default 1).
+    :param nblocks:
+        Number of blocks to split the trajectory into, or ``'auto'`` to
+        take it from how long the data stays correlated.
     :param str write:
         If given, write the mean MSD for each species to this CSV file.
         Columns: ``t_fs``, then ``msd_{species}_A2`` per species.
@@ -537,8 +539,8 @@ def run_msd(traj, stepsize=1, species=None, plot=False, savefig=None,
 
 
 def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
-            t_start_fit=5., t_end_fit=10., t_end=None, t_unit='ps',
-            nblocks=1, integration='trapezoid',
+            t_start_fit='auto', t_end_fit='auto', t_end=None, t_unit='ps',
+            nblocks='auto', integration='trapezoid',
             remove_angular_momentum=False, write=None, verbosity=1,
             precision='auto'):
     """
@@ -556,18 +558,21 @@ def run_vaf(traj, stepsize=1, species=None, plot=False, savefig=None,
         Show the VAF plot interactively (requires a display).
     :param str savefig:
         File path to save the plot. Mutually exclusive with *plot*.
-    :param float t_start_fit:
-        Start of the integral-averaging window (in *t_unit*; default 5).
-    :param float t_end_fit:
-        End of the integral-averaging window (in *t_unit*; default 10).
-    :param float t_end:
+    :param t_start_fit:
+        Start of the integral-averaging window (in *t_unit*), or
+        ``'auto'`` to take it from where the VAF has decayed.
+    :param t_end_fit:
+        End of the integral-averaging window (in *t_unit*), or
+        ``'auto'``.
+    :param t_end:
         Maximum lag time of the VAF (in *t_unit*).
         Defaults to *t_end_fit* when not set.
     :param str t_unit:
         Time unit for all time arguments
         (``'fs'``, ``'ps'``, or ``'dt'``; default ``'ps'``).
-    :param int nblocks:
-        Number of blocks to split the trajectory into (default 1).
+    :param nblocks:
+        Number of blocks to split the trajectory into, or ``'auto'`` to
+        take it from how long the data stays correlated.
     :param str integration:
         Integration method passed to :meth:`DynamicsAnalyzer.get_vaf`;
         ``'trapezoid'`` (default) or ``'simpson'``.
@@ -1146,29 +1151,45 @@ def _traj_parser():
     return p
 
 
-def _block_parser():
+def _block_parser(auto=True):
     """
     Build the parent parser for block averaging, which only the
     time-correlation commands (msd, vaf, vdos) support.  It used to be
     a global option that rdf and adf accepted and silently ignored.
 
+    :param bool auto:
+        Whether the block count may be left to the data.  The VDOS says
+        False: its blocks trade frequency resolution against spread,
+        which is a choice and not a measurement.
     :returns: :class:`argparse.ArgumentParser` to be used as a parent.
     """
     p = ArgumentParser(add_help=False)
-    p.add_argument(
-        '-n', '--nblocks', type=int, default=1, metavar='N',
-        help='Number of blocks to split the trajectory into (default: 1).')
+    if auto:
+        p.add_argument(
+            '-n', '--nblocks', type=_auto_or(int, '--nblocks'),
+            default='auto', metavar='N',
+            help='Number of blocks to split the trajectory into. The '
+                 'default, auto, uses blocks as long as the data stays '
+                 'correlated.')
+    else:
+        p.add_argument(
+            '-n', '--nblocks', type=_blocks_not_auto, default=1,
+            metavar='N',
+            help='Number of blocks to split the trajectory into '
+                 '(default: 1).')
     return p
 
 
 def _make_parser(command, description, blocks=True, trajectory=True,
-                 outputs=True):
+                 outputs=True, auto_blocks=True):
     """
     Build the parser for one command, with the shared parents attached.
 
     :param str command: The command name, e.g. ``'msd'``.
     :param str description: Shown at the top of ``--help``.
     :param bool blocks: Whether the command supports ``-n/--nblocks``.
+    :param bool auto_blocks:
+        Whether ``-n`` may be left to the data; see :func:`_block_parser`.
     :param bool trajectory:
         Whether the command needs frames that all hold the same atoms.
         False adds no :func:`_traj_parser` options and lets the command
@@ -1181,11 +1202,44 @@ def _make_parser(command, description, blocks=True, trajectory=True,
     if trajectory:
         parents.append(_traj_parser())
     if blocks:
-        parents.append(_block_parser())
+        parents.append(_block_parser(auto=auto_blocks))
     if outputs:
         parents.append(_output_parser())
     return ArgumentParser(prog='samos-{}'.format(command),
                           description=description, parents=parents)
+
+
+def _auto_or(cast, what):
+    """
+    An argparse type that takes a number or the word auto.
+
+    :param cast: What to read a number with, ``float`` or ``int``.
+    :param str what: Named in the error message.
+    """
+    def parse(value):
+        if value == 'auto':
+            return 'auto'
+        try:
+            return cast(value)
+        except ValueError:
+            raise ArgumentTypeError(
+                '{} takes a number or auto, not {!r}'.format(what, value))
+    parse.__name__ = '{}_or_auto'.format(cast.__name__)
+    return parse
+
+
+def _blocks_not_auto(value):
+    """An argparse type for a block count that has no auto."""
+    if value == 'auto':
+        raise ArgumentTypeError(
+            'the VDOS has no measurement to take the block count from: '
+            'its blocks trade frequency resolution against spread. '
+            'Pass a number.')
+    try:
+        return int(value)
+    except ValueError:
+        raise ArgumentTypeError(
+            '--nblocks takes a number, not {!r}'.format(value))
 
 
 def _add_fit_window(p, what):
@@ -1196,13 +1250,16 @@ def _add_fit_window(p, what):
     :param str what: What the window is used for, spliced into the help.
     """
     p.add_argument(
-        '-ts', '--t-start-fit', type=float, default=5., metavar='T',
-        dest='t_start_fit',
-        help='Start of the {} (default: 5, unit: --t-unit).'.format(what))
+        '-ts', '--t-start-fit', type=_auto_or(float, '--t-start-fit'),
+        default='auto', metavar='T', dest='t_start_fit',
+        help='Start of the {} (unit: --t-unit). The default, auto, is '
+             'where the data says the window starts.'.format(what))
     p.add_argument(
-        '-te', '--t-end-fit', type=float, default=10., metavar='T',
-        dest='t_end_fit',
-        help='End of the {} (default: 10, unit: --t-unit).'.format(what))
+        '-te', '--t-end-fit', type=_auto_or(float, '--t-end-fit'),
+        default='auto', metavar='T', dest='t_end_fit',
+        help='End of the {} (unit: --t-unit). The default, auto, is '
+             'where the data says it ends, or as late as the blocks '
+             'allow.'.format(what))
     p.add_argument(
         '--t-unit', default='ps', choices=['fs', 'ps', 'dt'],
         dest='t_unit', metavar='UNIT',
@@ -1241,8 +1298,8 @@ def _parser_vaf():
     _add_stepsize(p)
     _add_fit_window(p, 'integral-averaging window')
     p.add_argument(
-        '--t-end', type=float, default=None, metavar='T',
-        dest='t_end',
+        '--t-end', type=_auto_or(float, '--t-end'), default=None,
+        metavar='T', dest='t_end',
         help='Maximum lag time of the VAF (unit: --t-unit; '
              'default: t-end-fit).')
     p.add_argument(
@@ -1256,7 +1313,8 @@ def _parser_vaf():
 def _parser_vdos():
     p = _make_parser(
         'vdos',
-        'Calculate the VDOS via a Welch periodogram of atomic velocities.')
+        'Calculate the VDOS via a Welch periodogram of atomic velocities.',
+        auto_blocks=False)
     p.add_argument(
         '-sm', '--smoothing', type=int, default=1, metavar='N',
         help='Smoothing kernel width in frequency bins '

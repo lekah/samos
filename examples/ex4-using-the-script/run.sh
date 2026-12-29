@@ -39,36 +39,34 @@ say "MSD (ex1)" \
     "dump. --lammps-elements names the elements and is also what" \
     "selects the LAMMPS reader; --timestep is in fs, so 1000 says the" \
     "frames are 1 ps apart, overriding whatever the file claims." \
-    "The slope is fitted between 50 and 100 ps, and the spread over 4" \
-    "blocks gives the error bar." \
+    "No fit window and no block count are given, so both are measured:" \
+    "the slope is fitted where the MSD grows linearly with time, over" \
+    "blocks as long as the data stays correlated. Both are printed." \
     "Writes msd.png and msd.csv."
 
 samos-msd "$DATA/Al31-1200K-1ps.lammpstrj" \
     --timestep 1000 \
     --lammps-elements Al31 \
-    -n 4 \
     --savefig msd.png \
-    --write msd.csv \
-    --t-start-fit 50 --t-end-fit 100 --t-unit ps
+    --write msd.csv
 
 if [ -f "$DATA/LGPS-500K-1ns.lammpstrj" ]; then
     say "MSD of Li in LGPS" \
         "The same analysis on a real solid electrolyte: 1 ns of" \
         "Li10GeP2S12 at 500 K. This dump stores numeric atom types" \
         "rather than element names, so --lammps-types gives the" \
-        "symbols in type order. --species Li restricts the analysis to" \
-        "the mobile ion; the framework does not diffuse and would only" \
-        "dilute the result." \
+        "symbols in type order. Dropping --species Li would analyse the" \
+        "framework as well, which does not diffuse: it gets no say in" \
+        "the fit window, and its own coefficient comes out three orders" \
+        "of magnitude lower, consistent with zero." \
         "Writes msd-lgps.png and msd-lgps.csv."
 
     samos-msd "$DATA/LGPS-500K-1ns.lammpstrj" \
         --lammps-types Li Ge P S \
         --timestep 1000 \
         --species Li \
-        -n 3 \
         --savefig msd-lgps.png \
-        --write msd-lgps.csv \
-        --t-start-fit 50 --t-end-fit 100 --t-unit ps
+        --write msd-lgps.csv
 
 else
     say "MSD of Li in LGPS - skipped" \
@@ -84,18 +82,19 @@ say "VAF (ex2)" \
     "time from an extxyz file sampled every 2 fs -- fine enough to" \
     "resolve the vibrations. The file stores positions only, so" \
     "--compute-velocities derives velocities from them with the Verlet" \
-    "finite-difference formula. Integrating the VAF over 1-5 ps gives" \
-    "a diffusion coefficient arrived at independently of the MSD" \
-    "above; the two should agree." \
+    "finite-difference formula. Its integral is averaged from 1 ps, a" \
+    "little past where the VAF has decayed into the noise of its own" \
+    "tail, to as late as the blocks allow, and gives a diffusion" \
+    "coefficient arrived at independently of the MSD above. Naming one" \
+    "end of a window leaves the other to be measured." \
     "Writes vaf.png and vaf.csv."
 
 samos-vaf "$DATA/Al31-1200K-2fs.extxyz" \
     --timestep 2 \
     --compute-velocities \
-    -n 4 \
     --savefig vaf.png \
     --write vaf.csv \
-    --t-start-fit 1 --t-end-fit 5 --t-unit ps
+    --t-start-fit 1 --t-unit ps
 
 say "VDOS (ex2)" \
     "The vibrational density of states: the Fourier transform of that" \

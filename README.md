@@ -137,6 +137,36 @@ not offer them.
 `-n/--nblocks N` splits the trajectory into N blocks and is accepted by
 `samos-msd`, `samos-vaf` and `samos-vdos`.  It is not accepted by
 `samos-rdf` and `samos-adf`, which do not block-average.
+On `samos-msd` and `samos-vaf` it defaults to `auto`; see below.
+
+### The fit window and the blocks, measured rather than guessed
+
+`samos-msd` and `samos-vaf` default to `-ts auto -te auto -n auto`, which reads the window and the block length off the trajectory itself.
+
+For the MSD, the window is where the MSD grows linearly with time: the local slope of the MSD against time in log-log coordinates, which is 2 while an atom flies free, below 1 while it is caged, and 1 once it diffuses.
+The widest range of lags where that slope sits at 1 is the window.
+For the VAF, the window starts where the VAF has decayed into the noise of its own tail, which is where its running integral stops growing.
+
+The block length comes from the statistical inefficiency of the squared displacements: how many steps one independent sample of the diffusion coefficient is worth.
+A block is made at least that long and at least as long as the fit window, and the window is in turn capped so that five blocks fit, since the spread over fewer than five says little.
+Both the window and the block layout are printed:
+
+```
+    ! Window and blocks worked out from the trajectory
+      I will fit from 130 (130.0 ps) to 1666 (1666.0 ps)
+      local slope of the MSD there (1 is diffusive): Ge 0.05, Li 0.95, P 0.05, S 0.03
+      one sample is worth 102 step(s) (102 ps): 5 block(s)
+```
+
+That is a superionic conductor: Li diffuses, the framework does not, and the window comes from Li alone.
+A species whose slope is nowhere near 1 does not get a say in the window; it is still fitted over it, and its diffusion coefficient comes out consistent with zero, which is the right answer for it.
+
+Naming either end of the window keeps that end and measures the other, so `-ts auto -te 100` fits up to 100 ps and lets the data say where to start.
+Fitting from below where the MSD becomes linear is allowed and warned about, with the slope over the window given so you can see how far off linear it is.
+Where no species is diffusive at any lag, there is nothing to fit: the command says so, names the largest slope it found, and exits 2.
+That is usually a trajectory too short for the diffusion it is being asked about.
+
+`samos-vdos` keeps `-n 1` and does not accept `auto`: its blocks trade frequency resolution against spread, which is a choice rather than a measurement.
 
 ### Where the time between frames comes from
 
@@ -324,8 +354,14 @@ you do it.
 ### MSD
 
 ```bash
+# Window and blocks measured from the trajectory
+samos-msd traj.extxyz
+
 # Fit window 2-4 ps, 6 blocks, Li and O species
 samos-msd traj.extxyz --species Li O -n 6 --t-start-fit 2 --t-end-fit 4
+
+# Fit up to 100 ps, with the start and the blocks measured
+samos-msd traj.lammpstrj --lammps --timestep 1000 --t-end-fit 100
 
 # Specify fit window in femtoseconds
 samos-msd traj.extxyz --t-start-fit 2000 --t-end-fit 4000 --t-unit fs
@@ -343,6 +379,7 @@ samos-msd traj.lammpstrj --lammps-types Li Ge P S --timestep 1000 \
 
 Command options: `-s/--stepsize N`, `-ts/--t-start-fit T`,
 `-te/--t-end-fit T`, `--t-unit UNIT`.
+`-ts`, `-te` and `-n` default to `auto`.
 
 ### VAF
 
@@ -351,6 +388,9 @@ them, add `--compute-velocities` to derive them from positions -- which
 is only possible if every timestep was written.
 
 ```bash
+# Window and blocks measured from the trajectory
+samos-vaf traj.extxyz
+
 # 12 blocks, integral-averaging window 2-4 ps, max lag time 5 ps
 samos-vaf traj.extxyz -n 12 --t-start-fit 2 --t-end-fit 4 --t-end 5
 
@@ -369,6 +409,7 @@ samos-vaf traj.extxyz --compute-velocities --write vaf.csv --savefig vaf.png
 Command options: `-s/--stepsize N`, `-ts/--t-start-fit T`,
 `-te/--t-end-fit T`, `--t-end T`, `--t-unit UNIT`,
 `--integration {trapezoid,simpson}`, `-a/--remove-angular-momentum`.
+`-ts`, `-te` and `-n` default to `auto`.
 
 ### VDOS (vibrational density of states)
 

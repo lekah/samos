@@ -160,9 +160,11 @@ class TestFlags(CLITestCase):
         self.assertEqual(args.integration, 'simpson')
 
     def test_only_correlation_commands_take_nblocks(self):
-        for parser in (cli._parser_msd(), cli._parser_vaf(),
-                       cli._parser_vdos()):
-            self.assertEqual(parser.parse_args([self.traj_path]).nblocks, 1)
+        for parser in (cli._parser_msd(), cli._parser_vaf()):
+            self.assertEqual(
+                parser.parse_args([self.traj_path]).nblocks, 'auto')
+        self.assertEqual(
+            cli._parser_vdos().parse_args([self.traj_path]).nblocks, 1)
         # Blocking is meaningless for rdf and adf, which used to accept
         # --nblocks as a global option and silently ignore it.
         for parser in (cli._parser_rdf(), cli._parser_adf()):
@@ -303,7 +305,8 @@ class TestIndex(CLITestCase):
         for index, spacing, name in ((None, 1.0, 'full.csv'),
                                      ('::2', 2.0, 'strided.csv')):
             argv = [self.traj_path, '--timestep', '1', '--t-unit', 'dt',
-                    '-ts', '5', '-te', '20', '-q', '--write', self.out(name)]
+                    '-ts', '5', '-te', '20', '-n', '1', '-q',
+                    '--write', self.out(name)]
             if index is not None:
                 argv += ['-i', index]
             cli.main_msd(argv)
@@ -728,7 +731,7 @@ class TestIgnorePositions(CLITestCase):
         path = self._dump(os.path.join(self.tmpdir, 'vel.lammpstrj'),
                           with_positions=False)
         cli.main_vaf([path, '--timestep', '1', '-q', '--t-unit', 'dt',
-                      '-ts', '5', '-te', '20',
+                      '-ts', '5', '-te', '20', '-n', '1',
                       '--lammps-types', 'Li', 'O',
                       '--write', self.out('vaf.csv')])
         self.assert_csv(self.out('vaf.csv'),
@@ -1200,6 +1203,92 @@ class TestErrorReporting(CLITestCase):
         self.assertIn(status, (0, None))
         self.assertEqual(err, '')
         self.assertIn('Zr', out)
+
+
+class TestAutoWindow(CLITestCase):
+    """
+    The window and block count worked out from the trajectory, which is
+    what msd and vaf do when no window is named.
+    """
+
+    def _msd(self, *extra):
+        argv = [self.traj_path, '--timestep', '1', '--t-unit', 'dt']
+        return _run_cli(cli.main_msd, argv + list(extra))
+
+    def test_the_default_window_is_measured(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = self._msd('--write', self.out('msd.csv'))
+        self.assertIn(status, (0, None))
+        self.assertIn('Window and blocks worked out', out)
+        self.assertIn('local slope of the MSD', out)
+        self.assert_csv(self.out('msd.csv'), 't_fs,msd_Li_A2,msd_O_A2')
+
+    def test_quiet_says_nothing(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = self._msd('-q')
+        self.assertIn(status, (0, None))
+        self.assertEqual(out, '')
+
+    def test_an_explicit_start_with_a_measured_end(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = self._msd('-ts', '5')
+        self.assertIn(status, (0, None))
+        self.assertIn('fit from 5', out)
+
+    def test_a_measured_start_with_an_explicit_end(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = self._msd('-te', '30')
+        self.assertIn(status, (0, None))
+        self.assertIn('to 30', out)
+
+    def test_an_end_below_the_measured_start_is_refused(self):
+        status, _, err = self._msd('-ts', 'auto', '-te', '2', '-q')
+        self.assertEqual(status, 2)
+        self.assertIn('No fit window is left', err)
+
+    def test_the_block_count_is_reported(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = self._msd('-n', 'auto')
+        self.assertIn(status, (0, None))
+        self.assertRegex(out, r'one sample is worth \d+ step')
+
+    def test_an_explicit_window_keeps_its_numbers(self):
+        status, out, _ = self._msd('-ts', '5', '-te', '20', '-n', '2', '-q')
+        self.assertIn(status, (0, None))
+        self.assertNotIn('worked out', out)
+
+    def test_a_number_that_is_not_one_is_refused(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli._parser_msd().parse_args([self.traj_path, '-te', 'nonsense'])
+        with self.assertRaises(ArgumentTypeError) as ctx:
+            cli._auto_or(float, '--t-end-fit')('nonsense')
+        self.assertIn('or auto', str(ctx.exception))
+
+    def test_the_vdos_refuses_a_measured_block_count(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli._parser_vdos().parse_args([self.traj_path, '-n', 'auto'])
+        with self.assertRaises(ArgumentTypeError) as ctx:
+            cli._blocks_not_auto('auto')
+        self.assertIn('frequency resolution', str(ctx.exception))
+
+    def test_the_vaf_window_is_measured_too(self):
+        path = os.path.join(self.tmpdir, 'vel.extxyz')
+        _write_extxyz(path, nstep=400, velocities=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            status, out, _ = _run_cli(
+                cli.main_vaf,
+                [path, '--timestep', '1', '--t-unit', 'dt',
+                 '--write', self.out('vaf.csv')])
+        self.assertIn(status, (0, None))
+        self.assertIn('average the integral', out)
+        self.assert_csv(self.out('vaf.csv'),
+                        't_fs,vaf_Li_A2fs-2,vaf_O_A2fs-2')
 
 
 class TestFormatFlag(CLITestCase):

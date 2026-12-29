@@ -9,6 +9,8 @@ from scipy.signal import convolve
 from samos.trajectory import (check_trajectory_compatibility,
                              IncompatibleTrajectoriesException,
                              Trajectory)
+from samos.analysis.autowindow import (
+    decay_time, diffusive_window, mean_beta, statistical_inefficiency)
 from samos.utils.attributed_array import AttributedArray
 from samos.utils.constants import ANG2_FS_TO_CM2_S
 from samos.utils.exceptions import InputError
@@ -35,7 +37,18 @@ RunningParams = namedtuple('RunningParams', [
     't_long_end_dt',
     't_long_factor',
     'dtype',
+    'auto_window',
+    'auto_blocks',
 ])
+
+
+#: What a caller passes to have a value worked out from the data.
+AUTO = 'auto'
+
+
+def _is_auto(value):
+    """Whether *value* asks for the data to decide."""
+    return isinstance(value, str) and value == AUTO
 
 
 def _check_deprecated_time_kwargs(kwargs):
@@ -158,6 +171,160 @@ def _resolve_blocks(nstep, params):
             '{} steps: {}'.format(
                 nr_of_blocks, block_length_dt, nstep, reason))
     return block_length_dt, nr_of_blocks
+
+
+#: How many frames the probe thins a trajectory down to before
+#: measuring a window.  A window is a region of the log-log curve, so a
+#: thinned trajectory locates it as well as the full one.
+PROBE_FRAMES = 1000
+
+#: How many blocks the automatic layout aims for.  The spread over
+#: fewer than this rests on too few samples to read as an error bar.
+TARGET_BLOCKS = 5
+
+
+def _decimated(trajectories, getter, probe_frames=PROBE_FRAMES):
+    """
+    Every trajectory's array, thinned to about *probe_frames* frames.
+
+    One thinning factor for all of them, so the lag axes agree and the
+    curves can be averaged.
+
+    :param getter: What to read off each trajectory.
+    :returns: ``(arrays, step)``, *step* being the thinning factor.
+    """
+    nstep = min(traj.nstep for traj in trajectories)
+    step = max(1, nstep // probe_frames)
+    return ([np.ascontiguousarray(getter(traj)[::step])
+             for traj in trajectories], step)
+
+
+def _probe_curves(trajectories, species_of_interest, timestep_fs,
+                  kernel, probe_frames=PROBE_FRAMES):
+    """
+    One correlation curve per species, from thinned trajectories.
+
+    A single block over every time origin, which is the most the data
+    supports and needs no layout of its own.  Only the MSD is probed on
+    thinned frames: the VAF decays over a vibration, which thinning
+    would alias away.
+
+    :param str kernel: ``'msd'`` or ``'vaf'``.
+    :returns: ``(t_fs, {species: curve}, step)``.
+    """
+    from samos.analysis._fft_dynamics import (
+        calculate_msd_specific_atoms_max_stats,
+        calculate_vaf_specific_atoms)
+    if kernel == 'msd':
+        arrays, step = _decimated(
+            trajectories, lambda traj: traj.get_positions(), probe_frames)
+    else:
+        arrays, step = [traj.get_velocities() for traj in trajectories], 1
+    nr_of_t = min(len(array) for array in arrays) // 2
+    curves = {}
+    for species in species_of_interest:
+        total = np.zeros(nr_of_t)
+        for traj, array in zip(trajectories, arrays):
+            indices = traj.get_indices_of_species(species, start=1)
+            nstep, nat, _ = array.shape
+            if kernel == 'msd':
+                total += calculate_msd_specific_atoms_max_stats(
+                    array, indices, 1, 1, nr_of_t, nstep, nat,
+                    len(indices))
+            else:
+                total += calculate_vaf_specific_atoms(
+                    array, indices, 1, 1, nr_of_t, 1, nstep - nr_of_t,
+                    timestep_fs * step, 'trapezoid', nstep, nat,
+                    len(indices))[0][0]
+        curves[species] = total / len(trajectories)
+    return np.arange(nr_of_t) * timestep_fs * step, curves, step
+
+
+def _increment_inefficiency(trajectories, species_of_interest, delta_dt,
+                            probe_frames=PROBE_FRAMES):
+    """
+    How many steps one independent sample of D is worth.
+
+    The series is the squared displacement over a lag of *delta_dt*
+    steps, averaged over the atoms of a species: its mean is the
+    diffusion coefficient, so its correlation is what the spread over
+    blocks rests on.  The largest value over the species is returned,
+    since a block must be long enough for all of them.
+
+    :returns: The statistical inefficiency in steps.
+    """
+    arrays, step = _decimated(
+        trajectories, lambda traj: traj.get_positions(), probe_frames)
+    delta = max(1, delta_dt // step)
+    worst = 1.0
+    for species in species_of_interest:
+        for traj, array in zip(trajectories, arrays):
+            if len(array) <= 2 * delta:
+                continue
+            indices = traj.get_indices_of_species(species, start=0)
+            positions = array[:, indices]
+            displacement = positions[delta:] - positions[:-delta]
+            series = (displacement ** 2).sum(-1).mean(axis=1)
+            worst = max(worst,
+                        step * statistical_inefficiency(series))
+    return worst
+
+
+def _msd_window(t_fs, curves):
+    """
+    The lag window that every diffusive species is linear over.
+
+    :returns:
+        ``(start_fs, end_fs, windows, note)``.  *windows* holds what
+        each species scored; *note* is a line to warn with, or None.
+    :raises InputError: If no species is diffusive.
+    """
+    windows = {species: diffusive_window(t_fs, curve)
+               for species, curve in curves.items()}
+    voting = {species: window for species, window in windows.items()
+              if window.start_fs is not None}
+    if not voting:
+        best = max(window.beta_max for window in windows.values())
+        raise InputError(
+            'No lag window has the MSD growing linearly with time: the '
+            'largest local slope found is {:.2f}, against 1 for '
+            'diffusion. This trajectory is too short to measure a '
+            'diffusion coefficient from. Name a window explicitly to '
+            'fit it anyway.'.format(best))
+    start_fs = max(window.start_fs for window in voting.values())
+    end_fs = min(window.end_fs for window in voting.values())
+    if end_fs <= start_fs:
+        species, widest = max(
+            voting.items(), key=lambda kv: kv[1].end_fs / kv[1].start_fs)
+        return (widest.start_fs, widest.end_fs, windows,
+                'The diffusive species share no lag window, so the '
+                'widest single one, of {}, is used.'.format(species))
+    return start_fs, end_fs, windows, None
+
+
+def _vaf_window(t_fs, curves):
+    """
+    The lag window to average the VAF integral over.
+
+    It starts where the slowest species' VAF has decayed into the noise
+    of its own tail and runs to the end of the probed range, which the
+    caller caps.
+
+    :returns: ``(start_fs, end_fs, note)``.
+    :raises InputError: If a species' VAF has not decayed by then.
+    """
+    starts = {species: decay_time(t_fs, curve)
+              for species, curve in curves.items()}
+    undecayed = [species for species, start in starts.items()
+                 if start is None]
+    if undecayed:
+        raise InputError(
+            'The VAF of {} has not decayed within {:.3g} ps, so its '
+            'integral has not converged and no averaging window can be '
+            'taken from it. Name a window explicitly, or analyse a '
+            'longer trajectory.'.format(
+                ', '.join(sorted(undecayed)), t_fs[-1] / 1e3))
+    return max(starts.values()), float(t_fs[-1]), None
 
 
 def _species_factors(trajectory, atomic_species):
@@ -531,10 +698,22 @@ class DynamicsAnalyzer:
         stepsize_t = int(stepsize_t)
         stepsize_tau = int(stepsize_tau)
 
+        auto_window = (_is_auto(t_start_fit) or _is_auto(t_end_fit)
+                       or _is_auto(t_end))
+        auto_blocks = _is_auto(nr_of_blocks)
+        if (auto_window or auto_blocks) and not require_fitting:
+            raise InputError(
+                "'auto' has nothing to measure here: this analysis "
+                'fits no time series, and its blocks trade frequency '
+                'resolution against spread. Pass a number.')
+
         if require_fitting:
             # --- t_start_fit (scalar or list; default 0) ---
-            t_start_fit_dt = parse_time(t_start_fit, t_unit, timestep_fs)
-            if not np.all(np.asarray(t_start_fit_dt) >= 0):
+            t_start_fit_dt = (
+                None if _is_auto(t_start_fit)
+                else parse_time(t_start_fit, t_unit, timestep_fs))
+            if (t_start_fit_dt is not None
+                    and not np.all(np.asarray(t_start_fit_dt) >= 0)):
                 raise InputError('t_start_fit must be >= 0')
 
             # --- t_end_fit (required; scalar or list) ---
@@ -542,8 +721,11 @@ class DynamicsAnalyzer:
                 raise InputError(
                     'Provide a time to end fitting the time series '
                     '(t_end_fit=<value>, t_unit={!r}).'.format(t_unit))
-            t_end_fit_dt = parse_time(t_end_fit, t_unit, timestep_fs)
+            t_end_fit_dt = (
+                None if _is_auto(t_end_fit)
+                else parse_time(t_end_fit, t_unit, timestep_fs))
 
+        if require_fitting and not auto_window:
             if not np.all(
                     np.asarray(t_end_fit_dt) > np.asarray(t_start_fit_dt)):
                 raise InputError(
@@ -562,7 +744,7 @@ class DynamicsAnalyzer:
                     raise InputError(
                         't_start_fit and t_end_fit lists must have the '
                         'same length')
-        else:
+        elif not require_fitting:
             # Rejected rather than ignored: silently dropping a fit
             # window the caller asked for is worse than refusing it.
             if t_end_fit is not None:
@@ -580,7 +762,9 @@ class DynamicsAnalyzer:
             raise NotImplementedError('t_start > 0 is not implemented')
 
         # --- t_end (default: max of t_end_fit) ---
-        if t_end is not None:
+        if _is_auto(t_end) or (auto_window and t_end is None):
+            t_end_dt = None
+        elif t_end is not None:
             t_end_dt = parse_time(t_end, t_unit, timestep_fs)
         elif require_fitting:
             t_end_dt = int(np.max(t_end_fit_dt))
@@ -589,20 +773,28 @@ class DynamicsAnalyzer:
             # the trajectory for the longest lag; an analysis without a
             # lag window needs none held back.
             t_end_dt = 0
-        if require_fitting:
+        if require_fitting and t_end_dt is not None:
             if t_end_dt <= t_start_dt:
                 raise InputError('t_end must be greater than t_start')
-            if t_end_dt < int(np.max(t_end_fit_dt)):
+            if (t_end_fit_dt is not None
+                    and t_end_dt < int(np.max(t_end_fit_dt))):
                 raise InputError('t_end must be >= t_end_fit')
 
         # 0 when there is no lag window, in which case nothing reads it.
-        nr_of_t = (t_end_dt - t_start_dt) // stepsize_t
+        nr_of_t = (None if t_end_dt is None
+                   else (t_end_dt - t_start_dt) // stepsize_t)
 
         # --- block_length / nr_of_blocks (mutually exclusive) ---
-        if block_length is not None and nr_of_blocks is not None:
+        if auto_blocks and block_length is not None:
             raise InputError(
                 'block_length and nr_of_blocks are mutually exclusive')
-        if block_length is not None:
+        if auto_blocks:
+            block_length_dt = None
+            nr_of_blocks = None
+        elif block_length is not None and nr_of_blocks is not None:
+            raise InputError(
+                'block_length and nr_of_blocks are mutually exclusive')
+        elif block_length is not None:
             block_length_dt = parse_time(block_length, t_unit, timestep_fs)
             nr_of_blocks = None
         elif nr_of_blocks is not None:
@@ -644,7 +836,121 @@ class DynamicsAnalyzer:
             t_long_factor=t_long_factor,
             dtype=_resolve_precision(
                 getattr(self, '_trajectories', ()), kernel, precision),
+            auto_window=auto_window,
+            auto_blocks=auto_blocks,
         )
+
+    def _resolve_auto(self, p, trajectories, timestep_fs, kernel,
+                      target_blocks=TARGET_BLOCKS):
+        """
+        Fill in the window and the block layout left to the data.
+
+        :param p: Parameters whose automatic fields are still None.
+        :param str kernel: ``'msd'`` or ``'vaf'``.
+        :returns: A copy of *p* with every field set.
+        :raises InputError:
+            If nothing is diffusive, or if an explicit window leaves the
+            automatic one empty.
+        """
+        nstep = min(traj.nstep for traj in trajectories)
+        # A block carries the whole lag window on top of its own length,
+        # so this is the longest window that still leaves room for
+        # target_blocks of them.
+        cap_dt = nstep // (target_blocks + 1)
+        start_dt, end_dt = p.t_start_fit_dt, p.t_end_fit_dt
+        voting, betas = p.species_of_interest, {}
+
+        if p.auto_window:
+            t_fs, curves, _ = _probe_curves(
+                trajectories, p.species_of_interest, timestep_fs, kernel)
+            if kernel == 'msd':
+                auto_start, auto_end, windows, note = _msd_window(
+                    t_fs, curves)
+                voting = [species for species, window in windows.items()
+                          if window.start_fs is not None]
+            else:
+                auto_start, auto_end, note = _vaf_window(t_fs, curves)
+            if note is not None:
+                warn(note)
+            auto_start_dt = max(1, int(round(auto_start / timestep_fs)))
+            if start_dt is None:
+                start_dt = auto_start_dt
+            if end_dt is None:
+                end_dt = min(int(round(auto_end / timestep_fs)), cap_dt)
+            if start_dt >= end_dt:
+                raise InputError(
+                    'No fit window is left: the measured one starts at '
+                    '{} ({:.3g} ps), at or past the end of the window '
+                    'asked for, {} ({:.3g} ps).'.format(
+                        auto_start_dt, auto_start / 1e3, end_dt,
+                        end_dt * timestep_fs / 1e3))
+            if kernel == 'msd':
+                betas = {
+                    species: mean_beta(t_fs, curve,
+                                       start_dt * timestep_fs,
+                                       end_dt * timestep_fs)
+                    for species, curve in curves.items()}
+                if start_dt < auto_start_dt:
+                    warn(
+                        'Fitting from {} ({:.3g} ps), below the {} '
+                        '({:.3g} ps) where the MSD becomes linear: its '
+                        'local slope over the window is {}, against 1 '
+                        'for diffusion.'.format(
+                            start_dt, start_dt * timestep_fs / 1e3,
+                            auto_start_dt, auto_start / 1e3,
+                            ', '.join('{} {:.2f}'.format(species, beta)
+                                      for species, beta
+                                      in sorted(betas.items()))))
+
+        nr_of_blocks, block_length_dt = p.nr_of_blocks, p.block_length_dt
+        inefficiency = None
+        if p.auto_blocks:
+            if all(traj.has_positions for traj in trajectories):
+                inefficiency = _increment_inefficiency(
+                    trajectories, voting, start_dt)
+            else:
+                # Nothing to measure it on, so this is a floor: ten
+                # times the lag the VAF needs to decay.
+                inefficiency = 10.0 * start_dt
+            block_length_dt = max(int(np.ceil(inefficiency)), end_dt)
+            nr_of_blocks = max(1, (nstep - end_dt) // block_length_dt)
+            block_length_dt = None
+            if nr_of_blocks < target_blocks:
+                warn(
+                    'Only {} block(s) of {} steps fit, so the spread of '
+                    'the result rests on {} sample(s). Treat the error '
+                    'bar as indicative.'.format(
+                        nr_of_blocks, (nstep - end_dt) // nr_of_blocks,
+                        nr_of_blocks))
+
+        t_end_dt = end_dt if p.t_end_dt is None else p.t_end_dt
+        resolved = p._replace(
+            t_start_fit_dt=start_dt, t_end_fit_dt=end_dt,
+            t_end_dt=t_end_dt,
+            nr_of_t=(t_end_dt - p.t_start_dt) // p.stepsize_t,
+            nr_of_blocks=nr_of_blocks, block_length_dt=block_length_dt)
+
+        if self._verbosity > 0:
+            self._print_auto(resolved, betas, timestep_fs, kernel,
+                             inefficiency)
+        return resolved
+
+    def _print_auto(self, p, betas, timestep_fs, kernel, inefficiency):
+        """What the automatic window and block layout came out as."""
+        print('\n    ! Window and blocks worked out from the trajectory')
+        print('      {}'.format(_format_time_window(
+            p.t_start_fit_dt, p.t_end_fit_dt, timestep_fs,
+            'fit' if kernel == 'msd' else 'average the integral')))
+        if betas:
+            print('      local slope of the MSD there (1 is diffusive): '
+                  '{}'.format(', '.join(
+                      '{} {:.2f}'.format(species, beta)
+                      for species, beta in sorted(betas.items()))))
+        if inefficiency is not None:
+            print('      one sample is worth {:.0f} step(s) ({:.3g} ps): '
+                  '{} block(s)'.format(
+                      inefficiency, inefficiency * timestep_fs / 1e3,
+                      p.nr_of_blocks))
 
     def get_msd(self, decomposed=False, atom_indices=None,
                 t_unit='ps',
@@ -750,6 +1056,8 @@ class DynamicsAnalyzer:
             require_fitting=True,
             kernel='msd', precision=precision,
         )
+        if p.auto_window or p.auto_blocks:
+            p = self._resolve_auto(p, trajectories, timestep_fs, 'msd')
         # A scalar fit window is a list of one window from here on, so
         # that the fitting below has a single code path.  The extra
         # leading axis is taken off again where the results are stored,
@@ -1058,6 +1366,8 @@ class DynamicsAnalyzer:
             require_fitting=True,
             kernel='vaf', precision=precision,
         )
+        if p.auto_window or p.auto_blocks:
+            p = self._resolve_auto(p, trajectories, timestep_fs, 'vaf')
         if p.do_long:
             raise NotImplementedError('Do_long is not implemented for VAF')
 
