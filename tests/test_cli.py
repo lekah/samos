@@ -962,7 +962,36 @@ class TestDensityCommand(CLITestCase):
 
     def test_the_suffix_is_added(self):
         cli.main_density([self.traj_path, '-q', '-o', self.out('rho')])
-        self.assertTrue(os.path.exists(self.out('rho.xsf')))
+        self.assertTrue(os.path.exists(self.out('rho.vtk')))
+
+    def test_it_writes_a_vtk_grid_with_the_atoms_beside_it(self):
+        cli.main_density([self.traj_path, '--species', 'Li', '-q',
+                          '-o', self.out('density.vtk')])
+        with open(self.out('density.vtk')) as f:
+            head = f.read(200)
+        self.assertIn('DATASET STRUCTURED_POINTS', head)
+        with open(self.out('density-atoms.vtk')) as f:
+            atoms = f.read()
+        self.assertIn('DATASET POLYDATA', atoms)
+        self.assertIn('SCALARS atomic_number', atoms)
+
+    def test_the_default_output_is_a_vtk_grid(self):
+        args = cli._parser_density().parse_args([self.traj_path])
+        self.assertEqual(args.outfile, 'density.vtk')
+
+    def test_a_format_it_cannot_write_is_refused(self):
+        status, out, err = _run_cli(
+            cli.main_density,
+            [self.traj_path, '-q', '-o', self.out('density.cube')])
+        self.assertEqual(status, 2)
+        self.assertIn('.cube is not a format', err)
+        self.assertIn('.vtk', err)
+
+    def test_the_level_is_named_one_way_or_the_other(self):
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli._parser_density().parse_args(
+                [self.traj_path, '--isovalue', '1',
+                 '--enclosed-fraction', '0.5'])
 
     def test_a_single_species_file_still_has_its_atoms(self):
         """The mobile species is left out of the structure so the
@@ -980,11 +1009,10 @@ class TestDensityCommand(CLITestCase):
         self.assertEqual(lines[lines.index('PRIMCOORD') + 1].split()[0],
                          '4')
 
-    def test_it_takes_no_plot_options(self):
-        """There is no plot to make: the output is a grid file."""
-        for flag in ('--plot', '--write'):
-            with _silence_argparse(), self.assertRaises(SystemExit):
-                cli._parser_density().parse_args([self.traj_path, flag])
+    def test_it_writes_no_csv(self):
+        """There is no curve to tabulate: the output is a grid."""
+        with _silence_argparse(), self.assertRaises(SystemExit):
+            cli._parser_density().parse_args([self.traj_path, '--write'])
 
 
 class TestConvertCommand(CLITestCase):

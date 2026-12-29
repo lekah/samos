@@ -33,6 +33,7 @@ from ase import Atoms
 from samos.trajectory import Trajectory
 from samos.analysis.get_gaussian_density import (
     _compute_density_grid, get_gaussian_density)
+from samos.utils.exceptions import InputError
 from samos.io.xsf import read_xsf
 
 REF_DIR = os.path.join(os.path.dirname(__file__), 'ref')
@@ -214,6 +215,53 @@ class TestGetGaussianDensityEndToEnd(unittest.TestCase):
         # Li (index 1) is the species the density was built from, so
         # it's excluded from the plotted structure by default.
         self.assertEqual(result['atoms'], ['Cl'])
+
+
+class TestOutputFormat(unittest.TestCase):
+    """The extension of the output file picks the writer, and a VTK
+    grid takes the structure along in a second file."""
+
+    def setUp(self):
+        cell = np.diag([5.0, 5.0, 5.0])
+        atoms = Atoms('LiCl', cell=cell, pbc=True,
+                      positions=[[1.0, 1.0, 1.0], [3.0, 3.0, 3.0]])
+        self.traj = Trajectory(atoms=atoms, timestep=1.0)
+        rng = np.random.default_rng(3)
+        self.traj.set_positions(
+            atoms.get_positions()[None, :, :]
+            + rng.uniform(-0.3, 0.3, size=(5, 2, 3)))
+
+    def density(self, outputfile):
+        return get_gaussian_density(
+            self.traj, element='Li', outputfile=outputfile,
+            sigma=0.3, n_sigma=3.0, density=0.5, verbosity=0)
+
+    def test_a_vtk_grid_is_written_with_the_atoms_beside_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            res = self.density(os.path.join(d, 'out.vtk'))
+            written = sorted(os.listdir(d))
+        self.assertEqual(written, ['out-atoms.vtk', 'out.vtk'])
+        self.assertEqual(res.symbols, ['Cl'])
+        self.assertEqual(res.grid.shape, (11, 11, 11))
+
+    def test_an_xsf_grid_carries_the_atoms_itself(self):
+        with tempfile.TemporaryDirectory() as d:
+            res = self.density(os.path.join(d, 'out.xsf'))
+            written = sorted(os.listdir(d))
+        self.assertEqual(written, ['out.xsf'])
+        self.assertEqual(res.files, [os.path.join(d, 'out.xsf')])
+
+    def test_a_name_without_an_extension_is_given_the_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            res = self.density(os.path.join(d, 'out'))
+            self.assertTrue(res.files[0].endswith('out.vtk'))
+
+    def test_an_unknown_extension_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(InputError) as cm:
+                self.density(os.path.join(d, 'out.cube'))
+            self.assertIn('.vtk', str(cm.exception))
+            self.assertEqual(os.listdir(d), [])
 
 
 if __name__ == '__main__':

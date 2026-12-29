@@ -37,7 +37,11 @@ from samos.io.lammps import (
     main as convert_lammps_dump,
     read_lammps_dump,
 )
-from samos.analysis.get_gaussian_density import get_gaussian_density
+from samos.analysis.get_gaussian_density import (
+    DEFAULT_GRID_EXTENSION,
+    GRID_WRITERS,
+    get_gaussian_density,
+)
 from samos.analysis.dynamics import DynamicsAnalyzer
 from samos.utils.exceptions import InputError
 from samos.utils.precision import PRECISIONS, parse_precision
@@ -49,6 +53,7 @@ from samos.io.timestep import (
     resolve_timestep_fs,
     times_from_atoms_info,
 )
+from samos.plotting.plot_density import plot_density
 from samos.plotting.plot_dynamics import (
     plot_msd_isotropic,
     plot_power_spectrum,
@@ -918,21 +923,31 @@ def run_adf(traj, stepsize=1, centers=None, species_triplets=None,
     return res
 
 
-def run_density(traj, species=None, outfile='density.xsf', sigma=0.3,
-                n_sigma=3.0, grid_spacing=0.1, stepsize=1, verbosity=1):
+def run_density(traj, species=None, outfile='density.vtk', sigma=0.3,
+                n_sigma=3.0, grid_spacing=0.1, stepsize=1, plot=False,
+                savefig=None, isovalue=None, enclosed_fraction=0.5,
+                verbosity=1):
     """
     Write the gaussian-broadened probability density of one species to
-    an xsf file.
+    a grid file, and optionally draw its isosurface.
 
     :param traj: A pre-loaded :class:`~samos.trajectory.Trajectory`.
     :param list species:
         The one species to accumulate the density of, as a list of one
         symbol.  None takes every atom.
-    :param str outfile: The xsf file to write.
+    :param str outfile:
+        The grid file to write, its extension naming the format.
     :param float sigma: Gaussian broadening in Angstrom.
     :param float n_sigma: Multiple of *sigma* the broadening is cut at.
     :param float grid_spacing: Grid spacing in Angstrom.
     :param int stepsize: Step size over trajectory frames.
+    :param bool plot: Show the isosurface interactively.
+    :param str savefig: Save the isosurface to this file.
+    :param float isovalue:
+        The level to draw the surface at.  None takes it from
+        *enclosed_fraction*.
+    :param float enclosed_fraction:
+        The fraction of the summed density the surface encloses.
     :param int verbosity: 0 silences the progress printing.
     :raises ValueError: If more than one species is named.
     """
@@ -941,10 +956,20 @@ def run_density(traj, species=None, outfile='density.xsf', sigma=0.3,
             'samos-density writes one grid, so --species takes one '
             'symbol; got {}. Run it once per species.'.format(
                 ', '.join(species)))
-    return get_gaussian_density(
+    res = get_gaussian_density(
         traj, element=species[0] if species else None,
         outputfile=outfile, sigma=sigma, n_sigma=n_sigma,
         density=grid_spacing, stepsize=stepsize, verbosity=verbosity)
+    if plot or savefig:
+        level = plot_density(
+            res, isovalue=isovalue, enclosed_fraction=enclosed_fraction,
+            savefig=savefig)
+        if verbosity > 0:
+            encloses = ('' if isovalue is not None else
+                        ', which encloses {:.0%} of the density'.format(
+                            enclosed_fraction))
+            print('Drew the surface at {:.4E}{}'.format(level, encloses))
+    return res
 
 
 # Sub-command name -> one-line summary, used by the samos dispatcher.
@@ -954,7 +979,7 @@ COMMAND_SUMMARIES = (
     ('vdos', 'Vibrational density of states (Welch periodogram).'),
     ('rdf', 'Radial distribution function and its running integral.'),
     ('adf', 'Angular distribution function over bond triplets.'),
-    ('density', 'Gaussian-broadened probability density, as an xsf '
+    ('density', 'Gaussian-broadened probability density, as a grid '
                 'file.'),
     ('convert', 'Read a LAMMPS dump and write it as a trajectory.'),
 )
@@ -1400,21 +1425,27 @@ def _parser_adf():
 
 
 def _parser_density():
-    # outputs=False: the result is a grid written to an xsf file, so
-    # there is no curve to plot and no CSV to write.  trajectory=False:
+    # outputs=False: the result is a grid, so there is no curve and no
+    # CSV to write; --plot and --savefig are added below.
+    # trajectory=False:
     # a density needs no timestep, no derived velocities and no
     # recentering, but it does need every frame to hold the same atoms,
     # which _prepare_frames is told below.
     p = _make_parser(
         'density',
         'Calculate the gaussian-broadened probability density of a '
-        'species and write it as an xsf file.',
+        'species and write it as a grid file.',
         blocks=False, trajectory=False, outputs=False)
     _add_stepsize(p)
     p.add_argument(
-        '-o', '--outfile', default='density.xsf', metavar='FILE',
-        help='The xsf file to write (default: density.xsf). ".xsf" is '
-             'appended when missing.')
+        '-o', '--outfile', default='density.vtk', metavar='FILE',
+        help='The grid file to write (default: density.vtk). The '
+             'extension names the format, one of {}; a name without '
+             'one is given {}. A ".vtk" grid is written with the atoms '
+             'beside it, in a second file with "-atoms" added to the '
+             'name.'.format(
+                 ', '.join(sorted(GRID_WRITERS)),
+                 DEFAULT_GRID_EXTENSION))
     p.add_argument(
         '--sigma', type=float, default=0.3, metavar='A',
         help='Gaussian broadening of each atom in Angstrom '
@@ -1429,6 +1460,24 @@ def _parser_density():
         dest='grid_spacing',
         help='Grid spacing in Angstrom (default: 0.1). A finer grid '
              'costs memory as its cube.')
+    plot_group = p.add_mutually_exclusive_group()
+    plot_group.add_argument(
+        '--plot', action='store_true',
+        help='Show the isosurface interactively (needs pyvista).')
+    plot_group.add_argument(
+        '--savefig', metavar='FILE',
+        help='Save the isosurface to FILE instead of showing it '
+             '(needs pyvista).')
+    level_group = p.add_mutually_exclusive_group()
+    level_group.add_argument(
+        '--enclosed-fraction', type=float, default=0.5, metavar='F',
+        dest='enclosed_fraction',
+        help='Draw the surface at the level enclosing this fraction of '
+             'the density (default: 0.5).')
+    level_group.add_argument(
+        '--isovalue', type=float, metavar='V',
+        help='Draw the surface at this level, in place of '
+             '--enclosed-fraction.')
     return p
 
 
@@ -1780,6 +1829,9 @@ def main_density(argv=None):
                 species=args.species, outfile=args.outfile,
                 sigma=args.sigma, n_sigma=args.n_sigma,
                 grid_spacing=args.grid_spacing, stepsize=args.stepsize,
+                plot=args.plot, savefig=args.savefig,
+                isovalue=args.isovalue,
+                enclosed_fraction=args.enclosed_fraction,
                 verbosity=0 if args.quiet else 1)
 
 

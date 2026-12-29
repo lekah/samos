@@ -1,9 +1,68 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import os
 import sys
+from collections import namedtuple
+
 import numpy as np
+from samos.io.vtk import write_vtk, write_vtk_points
 from samos.io.xsf import write_xsf
+from samos.utils.exceptions import InputError
+
+
+#: What :func:`get_gaussian_density` returns: the grid, the cell it
+#: spans, the structure written beside it and the files written.
+DensityResult = namedtuple(
+    'DensityResult', ['grid', 'cell', 'symbols', 'positions', 'files'])
+
+
+def _atoms_filename(outputfile):
+    """The file the atoms go to beside the grid in *outputfile*."""
+    stem, ext = os.path.splitext(outputfile)
+    return '{}-atoms{}'.format(stem, ext)
+
+
+def _write_xsf(symbols, positions, cell, grid, outputfile):
+    write_xsf(symbols, positions, cell, data=grid, outfilename=outputfile)
+    return [outputfile]
+
+
+def _write_vtk(symbols, positions, cell, grid, outputfile):
+    write_vtk(cell, grid, outputfile)
+    atomsfile = _atoms_filename(outputfile)
+    write_vtk_points(symbols, positions, atomsfile)
+    return [outputfile, atomsfile]
+
+
+#: Output extension -> the writer for a grid and the structure it
+#: belongs to.  Each returns the files it wrote.
+GRID_WRITERS = {
+    '.vtk': _write_vtk,
+    '.xsf': _write_xsf,
+}
+
+#: The extension given to an output file that carries none.
+DEFAULT_GRID_EXTENSION = '.vtk'
+
+
+def _grid_writer(outputfile):
+    """
+    The writer for *outputfile*, and the name it writes to.
+
+    :raises InputError: If the extension names no known format.
+    """
+    ext = os.path.splitext(outputfile)[1].lower()
+    if not ext:
+        ext = DEFAULT_GRID_EXTENSION
+        outputfile += ext
+    try:
+        return GRID_WRITERS[ext], outputfile
+    except KeyError:
+        raise InputError(
+            '{} is not a format the density can be written in. '
+            'Name the file {}.'.format(
+                ext, ' or '.join(sorted(GRID_WRITERS))))
 
 
 def _compute_density_grid(positions, cell, indices_i_care, sigma,
@@ -89,14 +148,16 @@ def _compute_density_grid(positions, cell, indices_i_care, sigma,
     return counted
 
 
-def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
+def get_gaussian_density(trajectory, element=None,
+                         outputfile='density.vtk',
                          sigma=0.3, n_sigma=3.0, density=0.1,
                          istart=1, istop=None, stepsize=1,
                          indices_i_care=None, indices_exclude_from_plot=None,
                          verbosity=1):
     """
     Write the gaussian-broadened probability density of an atomic
-    species to an xsf file.
+    species to a grid file, and return it as a
+    :class:`DensityResult`.
 
     :param trajectory:
         The :class:`~samos.trajectory.Trajectory` to read positions and
@@ -105,7 +166,9 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
         The species to calculate the density for, has to be present in
         the chemical symbols. Ignored if indices_i_care is given.
     :param str outputfile:
-        The xsf outputfile, '.xsf' is appended if missing.
+        The file to write, its extension naming one of
+        :data:`GRID_WRITERS`.  A name without an extension is given
+        :data:`DEFAULT_GRID_EXTENSION`.
     :param float sigma: The gaussian broadening to apply, in angstrom
     :param float n_sigma:
         the multiple of sigma for which to
@@ -118,21 +181,20 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
         The atom indices to accumulate the density over, 1-based for
         fortran. Defaults to all atoms of element, or to all atoms.
     :param indices_exclude_from_plot:
-        The atom indices not written to the xsf file, 1-based.
+        The atom indices not written to the output, 1-based.
         Defaults to indices_i_care, so that the mobile species is not
         drawn on top of its own density, or to none of them where that
         is every atom.
     :param int verbosity: 0 silences the progress printing.
+    :raises InputError: If the extension names no known format.
     """
+    write, outputfile = _grid_writer(outputfile)
     cell = trajectory.cell
     positions = trajectory.get_positions()
 
     nstep, nat, _ = positions.shape
     symbols = trajectory.atoms.get_chemical_symbols()
     starting_pos = trajectory.atoms.get_positions()
-
-    if not outputfile.endswith('.xsf'):
-        outputfile += '.xsf'
 
     # indices_i_care are used to calculate the density
     if indices_i_care is None:
@@ -157,17 +219,17 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
     if verbosity > 0:
         print('Grid is {} x {} x {}'.format(n1, n2, n3))
         print('Box is  {} x {} x {}'.format(a, b, c))
-        print('Writing xsf file to', format(outputfile))
+        print('Writing the density to', outputfile)
     if indices_exclude_from_plot is None:
         # Leaving out the species being accumulated would empty the
-        # structure of a single-species system, and an xsf file with
+        # structure of a single-species system, and a structure with
         # no atom in it is one some viewers refuse.
         indices_exclude_from_plot = (
             [] if len(indices_i_care) == nat else indices_i_care)
     if verbosity > 0:
         print(
             '(get_gaussian_density) We do not show these atoms in the '
-            f'xsf file: {indices_exclude_from_plot}')
+            f'output: {indices_exclude_from_plot}')
 
     S = np.diag([1., 1., 1., -(sigma*n_sigma/density)**2])
     cellT = cell.T
@@ -213,12 +275,16 @@ def get_gaussian_density(trajectory, element=None, outputfile='out.xsf',
         positions, cell, indices_i_care, sigma, n1, n2, n3, b1, b2, b3,
         istart, istop, stepsize)
 
-    write_xsf(
-        [s for i, s in enumerate(symbols, start=1)
-         if i not in indices_exclude_from_plot],
+    shown_symbols = [s for i, s in enumerate(symbols, start=1)
+                     if i not in indices_exclude_from_plot]
+    shown_positions = np.array(
         [p for i, p in enumerate(starting_pos, start=1)
-         if i not in indices_exclude_from_plot],
-        cell, data=grid, outfilename=outputfile)
+         if i not in indices_exclude_from_plot]).reshape(-1, 3)
+    files = write(
+        shown_symbols, shown_positions, cell, grid, outputfile)
+    return DensityResult(
+        grid=grid, cell=cell, symbols=shown_symbols,
+        positions=shown_positions, files=files)
 
 
 if __name__ == '__main__':

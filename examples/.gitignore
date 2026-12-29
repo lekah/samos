@@ -1,4 +1,5 @@
 *.png
 *.csv
 *.xsf
+*.vtk
 LGPS-500K-1ns.lammpstrj

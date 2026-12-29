@@ -25,6 +25,13 @@ pip install .
 
 That brings in `numpy`, `ase`, `scipy` and `matplotlib`.
 
+Drawing an ionic density in 3D needs `pyvista`, which is left out of
+that list because of its size:
+
+```bash
+pip install ".[plot3d]"
+```
+
 No compiler is needed -- there is nothing left to build. (If you're
 on an older checkout that still expects gfortran or a C++ toolchain,
 pull the latest; see "Backwards-incompatible changes" below.)
@@ -41,7 +48,7 @@ Working examples are in the `examples/` directory:
 | `ex2-compute-VAF-from-extxyz/` | VAF and VDOS from an extxyz file |
 | `ex3-compute-RDF/` | Radial distribution function |
 | `ex4-using-the-script/` | The three above reproduced with the command-line tools |
-| `ex5-compute-ionic-density/` | Ionic probability density, written as an xsf file |
+| `ex5-compute-ionic-density/` | Ionic probability density, written as a VTK grid and drawn |
 
 Run `bash run.sh` from inside `examples/ex4-using-the-script/` to see
 every command in action; the paths in it are relative to that
@@ -65,7 +72,7 @@ samos-msd TRAJECTORY [options]
 | `samos-vdos` | Vibrational density of states (Welch periodogram) |
 | `samos-rdf` | Radial distribution function and its running integral |
 | `samos-adf` | Angular distribution function over bond triplets |
-| `samos-density` | Gaussian-broadened probability density, as an xsf file |
+| `samos-density` | Gaussian-broadened probability density, as a grid file |
 | `samos-convert` | Read a LAMMPS dump and write it as a trajectory |
 
 `samos` is a dispatcher for the same commands, so that `samos` on its
@@ -88,8 +95,9 @@ Time values are plain floats; the unit is set with `--t-unit`
 
 `samos-convert` has a command line of its own; `samos-convert --help`
 lists it.  The three output options at the bottom of this table belong
-to the commands that produce a curve, so `samos-density`, which writes
-a grid file, does not take them.
+to the commands that produce a curve.  `samos-density` writes a grid
+file, so it takes no `--write`; it has `--plot` and `--savefig` of its
+own, which draw an isosurface rather than a curve.
 
 | Flag | Description |
 |------|-------------|
@@ -492,20 +500,44 @@ Angles and bond cutoffs are measured in open space where the frames carry no cel
 
 `samos-density` accumulates the positions of one species into a
 gaussian-broadened probability density on a grid and writes it, with
-the structure of the first frame, to an xsf file that VESTA, XCrySDen
-and OVITO all read.  The mobile species itself is left out of the
-structure, so its density is not drawn on top of its own atoms.
+the structure of the first frame, to a file.  The mobile species
+itself is left out of the structure, so its density is not drawn on
+top of its own atoms.
+
+The extension of `-o` names the format:
+
+| Extension | What is written | What reads it |
+|-----------|-----------------|---------------|
+| `.vtk` (default) | The grid, and the atoms beside it in `<name>-atoms.vtk` | ParaView, PyVista, VisIt |
+| `.xsf` | The grid and the atoms in one file | VESTA, XCrySDen, OVITO |
+
+A legacy VTK file holds one dataset, which is why the atoms go into a
+second file; open both in ParaView and glyph the atoms by their
+`atomic_number`.  A skewed cell is written as a structured grid with a
+position per point, an orthogonal one as an origin and a spacing.
+Either way the first layer of the grid is repeated at the far end, so
+that a surface closes across the periodic boundary.
 
 ```bash
 # Where the lithium goes, at the default 0.3 A broadening
-samos-density traj.lammpstrj --lammps --species Li -o density.xsf
+samos-density traj.lammpstrj --lammps --species Li -o density.vtk
 
 # A coarser grid and every 10th frame, for a long trajectory
 samos-density traj.extxyz --species Li --grid-spacing 0.2 -s 10
+
+# Draw the isosurface and the atoms into a png
+samos-density traj.extxyz --species Li --savefig density.png
 ```
 
+`--plot` opens the surface in a window and `--savefig FILE` writes it
+to an image; both need `pyvista`, which `pip install ".[plot3d]"`
+brings in.  The level is chosen by `--enclosed-fraction F`, the
+fraction of the summed density the surface encloses (default 0.5), or
+named outright with `--isovalue V`.
+
 Command options: `-o/--outfile FILE`, `--sigma A`, `--n-sigma N`,
-`--grid-spacing A`, `-s/--stepsize N`.  One run writes one grid, so
+`--grid-spacing A`, `-s/--stepsize N`, `--plot`, `--savefig FILE`,
+`--enclosed-fraction F`, `--isovalue V`.  One run writes one grid, so
 `--species` takes a single symbol; with none it takes every atom.  The
 grid costs memory as the cube of `--grid-spacing`.
 
@@ -871,6 +903,20 @@ Previously returned a 14-element positional tuple.  Now returns a
 `RunningParams` namedtuple; callers must access fields by name
 (e.g. `rp.t_start_fit_dt` instead of `rp[5]`).
 
+### The ionic density is written as a VTK grid
+
+`samos-density` defaults to `-o density.vtk` and `get_gaussian_density`
+to `outputfile='density.vtk'`, where both wrote an xsf file before.
+The extension now picks the format out of `GRID_WRITERS`, and one it
+does not know raises `InputError`; `.xsf` was previously appended to
+whatever name was given.  A `.vtk` grid is written with the atoms
+beside it in a second file, since the format holds one dataset.
+
+`get_gaussian_density` returns a `DensityResult` -- the grid, the
+cell, the structure written beside it and the files written -- where
+it returned nothing before.  `samos.plotting.plot_density` takes that
+result and draws it.
+
 ### `get_gaussian_density` no longer needs a Fortran build
 
 `get_gaussian_density` now bins the density onto the grid in pure
@@ -893,7 +939,8 @@ The Fortran carried two bugs, both fixed rather than ported over:
   gaussian is usually broader than one grid spacing, so the shift
   didn't stand out.
 
-`get_gaussian_density`'s own arguments and defaults are unchanged.
+`get_gaussian_density`'s own arguments were unchanged by that work;
+its output format has since moved to VTK (see above).
 The output `.xsf` file now uses the same `%.4E` grid formatting as
 every other writer in `samos.io.xsf`, rather than the Fortran's
 `%20.10f`, and the density itself is shifted by one grid cell (and,
